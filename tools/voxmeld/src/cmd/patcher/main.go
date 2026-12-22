@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/dloebl/voxmeld/internal/bnk"
 	"github.com/dloebl/voxmeld/internal/bsa"
 	"github.com/dloebl/voxmeld/internal/config"
 	"github.com/dloebl/voxmeld/internal/mapping"
+	"github.com/dloebl/voxmeld/internal/pak"
 	"github.com/dloebl/voxmeld/internal/wem"
 )
 
 func main() {
 	repoRoot := flag.String("root", ".", "path to patcher repository root")
-	phase := flag.String("phase", "check", "phase to run: check, bsa, wem")
+	phase := flag.String("phase", "check", "phase to run: check, bsa, wem, pak")
 	inputFile := flag.String("in", "", "input audio/video file (for -phase wem)")
 	outputFile := flag.String("out", "", "output .wem file (for -phase wem)")
 	flag.Parse()
@@ -54,10 +57,140 @@ func main() {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
+	case "pak":
+		if err := runPhasePAK(cfg, eng); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check, bsa, wem)\n", *phase)
+		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check, bsa, wem, pak)\n", *phase)
 		os.Exit(2)
 	}
+}
+
+func runPhasePAK(cfg *config.Config, eng *mapping.Engine) error {
+	origRes, err := cfg.ResolveOriginalBSAs()
+	if err != nil {
+		return err
+	}
+	pakPath, err := cfg.FindObrePak()
+	if err != nil {
+		return err
+	}
+	ffmpegPath, err := wem.FindFFmpeg(cfg.RepoRoot)
+	if err != nil {
+		return err
+	}
+	enc, err := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+	if err != nil {
+		return err
+	}
+
+	origPaths := append(append([]string(nil), origRes.Base...), origRes.OptionalDLC...)
+	origSet, err := bsa.OpenSet(origPaths)
+	if err != nil {
+		return err
+	}
+	defer origSet.Close()
+
+	origIndex := eng.BuildOriginalIndex(origSet.AllPaths(), origRes.HasOptionalDLC, func(relPath string) bool {
+		info, err := os.Stat(filepath.Join(cfg.CustomDir(), relPath))
+		return err == nil && !info.IsDir()
+	})
+
+	gamePak, err := pak.Open(pakPath)
+	if err != nil {
+		return fmt.Errorf("open game pak %s: %w", pakPath, err)
+	}
+	defer gamePak.Close()
+
+	outPakPath := filepath.Join(cfg.RepoRoot, "Mod", "Content", "Paks", "~mods",
+		fmt.Sprintf("german-voices-oblivion-remastered-voxmeld_%s_P.pak", cfg.Version))
+	pw, err := pak.Create(outPakPath, "../../../OblivionRemastered")
+	if err != nil {
+		return fmt.Errorf("create output pak: %w", err)
+	}
+
+	ctx := context.Background()
+	writtenBNKs := 0
+	for _, entry := range origIndex {
+		if entry.ConvertName == "" {
+			continue
+		}
+		targets := bnk.ExpandTargets(entry.ConvertName)
+		if len(targets) == 0 {
+			continue
+		}
+
+		// Resolve matching BNK entries before spending CPU encoding audio.
+		type resolvedTarget struct {
+			cand     bnk.Candidate
+			pakEntry pak.Entry
+		}
+		var resolved []resolvedTarget
+		for _, t := range targets {
+			if pe, ok := gamePak.Entries[strings.ToLower(t.PrimaryPath)]; ok {
+				resolved = append(resolved, resolvedTarget{cand: t, pakEntry: pe})
+				continue
+			}
+			if t.FallbackPath != "" {
+				if pe, ok := gamePak.Entries[strings.ToLower(t.FallbackPath)]; ok {
+					resolved = append(resolved, resolvedTarget{cand: t, pakEntry: pe})
+				}
+			}
+		}
+		if len(resolved) == 0 {
+			continue
+		}
+
+		var mp3Data []byte
+		if entry.IsCustom {
+			mp3Data, err = os.ReadFile(filepath.Join(cfg.CustomDir(), entry.CustomPath))
+		} else {
+			var found bool
+			mp3Data, found, err = origSet.ReadFile(entry.ArchivePath)
+			if err == nil && !found {
+				continue
+			}
+		}
+		if err != nil {
+			_ = pw.Close()
+			return fmt.Errorf("read %s: %w", entry.RenamedPath, err)
+		}
+
+		wemData, err := enc.EncodeBytes(ctx, mp3Data)
+		if err != nil {
+			_ = pw.Close()
+			return fmt.Errorf("encode %s: %w", entry.ConvertName, err)
+		}
+
+		for _, rt := range resolved {
+			rawBNK, err := gamePak.ReadEntry(rt.pakEntry)
+			if err != nil {
+				_ = pw.Close()
+				return fmt.Errorf("read bnk %s: %w", rt.pakEntry.Path, err)
+			}
+			patchedBNK, mediaID, err := bnk.Patch(rawBNK, uint32(len(wemData)))
+			if err != nil {
+				continue
+			}
+			if err := pw.WriteFile(rt.pakEntry.Path, patchedBNK); err != nil {
+				_ = pw.Close()
+				return fmt.Errorf("write bnk %s: %w", rt.pakEntry.Path, err)
+			}
+			if err := pw.WriteFile(bnk.MediaOutPath(mediaID, rt.cand.IsVideo), wemData); err != nil {
+				_ = pw.Close()
+				return fmt.Errorf("write wem %d: %w", mediaID, err)
+			}
+			writtenBNKs++
+		}
+	}
+
+	if err := pw.Close(); err != nil {
+		return fmt.Errorf("finalize pak: %w", err)
+	}
+	fmt.Printf("Wrote %s (bnks=%d entries=%d)\n", outPakPath, writtenBNKs, pw.EntryCount())
+	return nil
 }
 
 func runPhaseWEM(cfg *config.Config, inPath, outPath string) error {
