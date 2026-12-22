@@ -492,6 +492,13 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var sess *wem.LibavSession
+			if le, ok := enc.(*wem.LibavEncoder); ok {
+				if s, sErr := le.NewSession(); sErr == nil {
+					sess = s
+					defer sess.Close()
+				}
+			}
 			for j := range jobCh {
 				var (
 					wemData []byte
@@ -511,7 +518,11 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 						}
 					}
 					if err == nil {
-						wemData, err = enc.EncodeBytes(ctx, mp3Data)
+						if sess != nil {
+							wemData, err = sess.EncodeBytes(ctx, mp3Data)
+						} else {
+							wemData, err = enc.EncodeBytes(ctx, mp3Data)
+						}
 					}
 				}
 				var bnks []preparedBNK
