@@ -1,3 +1,4 @@
 tools/BSArch/** linguist-vendored
 tools/sound2wem/** linguist-vendored
 tools/repak/** linguist-vendored
+*.dll filter=lfs diff=lfs merge=lfs -text
