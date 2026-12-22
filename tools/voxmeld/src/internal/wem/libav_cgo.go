@@ -117,7 +117,7 @@ static int drain_encoder(AVCodecContext *enc, AVPacket *pkt, ByteBuf *data, Size
     return ret;
 }
 
-static EncodeResult encode_internal(AVFormatContext *fmt, int64_t bitrate, float gain_lin) {
+static EncodeResult encode_internal(AVFormatContext *fmt, int64_t bitrate, float gain_lin, int complexity) {
     av_log_set_level(AV_LOG_ERROR);
     EncodeResult res;
     memset(&res, 0, sizeof(res));
@@ -164,6 +164,9 @@ static EncodeResult encode_internal(AVFormatContext *fmt, int64_t bitrate, float
     av_opt_set(enc->priv_data, "vbr", "on", 0);
     av_opt_set(enc->priv_data, "application", "audio", 0);
     av_opt_set_double(enc->priv_data, "frame_duration", 20.0, 0);
+    if (complexity >= 0 && complexity <= 10) {
+        enc->compression_level = complexity;
+    }
 
     if ((ret = avcodec_open2(enc, encCodec, NULL)) < 0) { res.err = ret; goto cleanup; }
     res.pre_skip = (uint16_t)enc->initial_padding;
@@ -340,7 +343,7 @@ cleanup:
     return res;
 }
 
-static EncodeResult encode_bytes_libav(const uint8_t *buf, int len, int64_t bitrate, float gain_lin) {
+static EncodeResult encode_bytes_libav(const uint8_t *buf, int len, int64_t bitrate, float gain_lin, int complexity) {
     EncodeResult res;
     memset(&res, 0, sizeof(res));
 
@@ -370,14 +373,14 @@ static EncodeResult encode_bytes_libav(const uint8_t *buf, int len, int64_t bitr
         return res;
     }
 
-    res = encode_internal(fmt, bitrate, gain_lin);
+    res = encode_internal(fmt, bitrate, gain_lin, complexity);
     avformat_close_input(&fmt);
     av_freep(&avio->buffer);
     avio_context_free(&avio);
     return res;
 }
 
-static EncodeResult encode_file_libav(const char *path, int64_t bitrate, float gain_lin) {
+static EncodeResult encode_file_libav(const char *path, int64_t bitrate, float gain_lin, int complexity) {
     EncodeResult res;
     memset(&res, 0, sizeof(res));
 
@@ -387,7 +390,7 @@ static EncodeResult encode_file_libav(const char *path, int64_t bitrate, float g
         res.err = ret;
         return res;
     }
-    res = encode_internal(fmt, bitrate, gain_lin);
+    res = encode_internal(fmt, bitrate, gain_lin, complexity);
     avformat_close_input(&fmt);
     return res;
 }
@@ -406,9 +409,10 @@ import (
 // LibavEncoder encodes MP3/BIK audio directly in-process using the bundled
 // libavformat/libavcodec/libswresample DLLs (no ffmpeg.exe process spawns).
 type LibavEncoder struct {
-	Bitrate int64
-	GainDB  float64
-	gainLin float32
+	Bitrate    int64
+	GainDB     float64
+	Complexity int // 0..10 (libopus default is 10)
+	gainLin    float32
 }
 
 // NewLibavEncoder parses bitrate (e.g. "96k") and gainDB (e.g. "-4.6").
@@ -430,9 +434,10 @@ func NewLibavEncoder(bitrateStr, gainDBStr string) (*LibavEncoder, error) {
 		gainLin = float32(math.Pow(10.0, gain/20.0))
 	}
 	return &LibavEncoder{
-		Bitrate: br,
-		GainDB:  gain,
-		gainLin: gainLin,
+		Bitrate:    br,
+		GainDB:     gain,
+		Complexity: 3,
+		gainLin:    gainLin,
 	}, nil
 }
 
@@ -466,6 +471,7 @@ func (e *LibavEncoder) EncodeBytes(ctx context.Context, input []byte) ([]byte, e
 		C.int(len(input)),
 		C.int64_t(e.Bitrate),
 		C.float(e.gainLin),
+		C.int(e.Complexity),
 	)
 	defer C.free_result(&res)
 	return resultToWem(&res)
@@ -479,7 +485,7 @@ func (e *LibavEncoder) EncodeFile(ctx context.Context, inputPath string) ([]byte
 	}
 	cpath := C.CString(inputPath)
 	defer C.free(unsafe.Pointer(cpath))
-	res := C.encode_file_libav(cpath, C.int64_t(e.Bitrate), C.float(e.gainLin))
+	res := C.encode_file_libav(cpath, C.int64_t(e.Bitrate), C.float(e.gainLin), C.int(e.Complexity))
 	defer C.free_result(&res)
 	return resultToWem(&res)
 }

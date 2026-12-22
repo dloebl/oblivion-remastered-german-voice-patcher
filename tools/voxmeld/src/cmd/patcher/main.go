@@ -33,6 +33,7 @@ func main() {
 	gainDB := flag.String("gain", "", "override OPUS_GAIN_DB (e.g. -4.6)")
 	workers := flag.Int("workers", runtime.NumCPU(), "parallel encode workers for pak/all")
 	encoderMode := flag.String("encoder", "libav", "audio encoder backend: libav (in-process), pipe (ffmpeg.exe)")
+	complexity := flag.Int("complexity", 3, "libopus complexity 0..10 (3=fast default, 10=max analysis)")
 	pakPathFlag := flag.String("pak", "", "path to .pak file (for -phase verify)")
 	baselineDir := flag.String("baseline", "", "path to baseline Mod/BSA directory (for -phase diff-bsa)")
 	ignoreMismatch := flag.Bool("ignore-mismatch", false, "ignore original BSA size mismatch")
@@ -74,12 +75,12 @@ func main() {
 			os.Exit(1)
 		}
 	case "wem":
-		if err := runPhaseWEM(cfg, *encoderMode, *inputFile, *outputFile); err != nil {
+		if err := runPhaseWEM(cfg, *encoderMode, *complexity, *inputFile, *outputFile); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
 	case "pak":
-		if err := runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode); err != nil {
+		if err := runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode, *complexity); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
@@ -88,7 +89,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "ERROR: BSA phase failed: %v\n", err)
 			os.Exit(1)
 		}
-		if err := runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode); err != nil {
+		if err := runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode, *complexity); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: PAK phase failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -175,12 +176,13 @@ func loadConfigWithOverrides(repoRoot, obre, orig, backup, bitrate, gain string,
 	return cfg, nil
 }
 
-func createEncoder(cfg *config.Config, mode string) (wem.Encoder, string, error) {
+func createEncoder(cfg *config.Config, mode string, complexity int) (wem.Encoder, string, error) {
 	switch strings.ToLower(mode) {
 	case "libav":
 		enc, err := wem.NewLibavEncoder(cfg.OpusBitrate, cfg.OpusGainDB)
 		if err == nil {
-			return enc, "libav (in-process)", nil
+			enc.Complexity = complexity
+			return enc, fmt.Sprintf("libav (in-process, complexity=%d)", complexity), nil
 		}
 		// Graceful fallback to ffmpeg.exe pipe if CGO libav isn't compiled in.
 		ffmpegPath, fErr := wem.FindFFmpeg(cfg.RepoRoot)
@@ -207,8 +209,8 @@ func createEncoder(cfg *config.Config, mode string) (wem.Encoder, string, error)
 	}
 }
 
-func runPhaseWEM(cfg *config.Config, mode, inPath, outPath string) error {
-	enc, label, err := createEncoder(cfg, mode)
+func runPhaseWEM(cfg *config.Config, mode string, complexity int, inPath, outPath string) error {
+	enc, label, err := createEncoder(cfg, mode, complexity)
 	if err != nil {
 		return err
 	}
@@ -330,7 +332,7 @@ type encodedResult struct {
 	err     error
 }
 
-func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, workers int, encoderMode string) error {
+func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, workers int, encoderMode string, complexity int) error {
 	t0 := time.Now()
 	if workers < 1 {
 		workers = runtime.NumCPU()
@@ -344,7 +346,7 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 	if err != nil {
 		return err
 	}
-	enc, encLabel, err := createEncoder(cfg, encoderMode)
+	enc, encLabel, err := createEncoder(cfg, encoderMode, complexity)
 	if err != nil {
 		return err
 	}
