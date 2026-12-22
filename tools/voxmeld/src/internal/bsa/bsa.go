@@ -292,20 +292,12 @@ func (r *Reader) ReadEntry(e Entry) ([]byte, error) {
 	return DecodeEntryData(raw, r.Header.ArchiveFlags, e.RawSize)
 }
 
-// DecodeEntryData strips the embedded filename prefix (if FlagEmbedFileNames)
-// and inflates zlib data (if compressed).
+// DecodeEntryData inflates zlib data if compressed.
+// Note: TES4 (Oblivion v103) does NOT embed filenames inside file payloads;
+// bit 0x0100 in ArchiveFlags is ignored by Oblivion v103 (embedded filenames
+// were introduced in v104 / Fallout 3 & Skyrim).
 func DecodeEntryData(raw []byte, archiveFlags, rawSize uint32) ([]byte, error) {
 	data := raw
-	if (archiveFlags & FlagEmbedFileNames) != 0 {
-		if len(data) < 1 {
-			return nil, errors.New("embedded filename length missing")
-		}
-		prefixLen := int(data[0])
-		if len(data) < 1+prefixLen {
-			return nil, fmt.Errorf("embedded filename truncated: need %d, have %d", 1+prefixLen, len(data))
-		}
-		data = data[1+prefixLen:]
-	}
 
 	archComp := (archiveFlags & FlagCompressed) != 0
 	toggled := (rawSize & SizeToggleCompress) != 0
@@ -513,10 +505,9 @@ func PatchCopy(src *Reader, dstPath string, replaceFn ReplaceFunc) (PatchStats, 
 	return stats, nil
 }
 
-// EncodeEntryData encodes a file payload according to archiveFlags (embedded filename)
-// and desired compressed state.
+// EncodeEntryData encodes a file payload according to archiveFlags and desired
+// compressed state (no embedded filenames in TES4 v103).
 func EncodeEntryData(folder, name string, payload []byte, archiveFlags uint32, compressed bool) (encoded []byte, rawSize uint32, err error) {
-	var body []byte
 	if compressed {
 		var zbuf bytes.Buffer
 		var lenBuf [4]byte
@@ -529,25 +520,9 @@ func EncodeEntryData(folder, name string, payload []byte, archiveFlags uint32, c
 		if err := zw.Close(); err != nil {
 			return nil, 0, err
 		}
-		body = zbuf.Bytes()
+		encoded = zbuf.Bytes()
 	} else {
-		body = payload
-	}
-
-	if (archiveFlags & FlagEmbedFileNames) != 0 {
-		full := name
-		if folder != "" {
-			full = folder + "\\" + name
-		}
-		if len(full) > 255 {
-			return nil, 0, fmt.Errorf("embedded filename too long (%d bytes): %s", len(full), full)
-		}
-		encoded = make([]byte, 1+len(full)+len(body))
-		encoded[0] = byte(len(full))
-		copy(encoded[1:], full)
-		copy(encoded[1+len(full):], body)
-	} else {
-		encoded = body
+		encoded = payload
 	}
 
 	rawSize = uint32(len(encoded))

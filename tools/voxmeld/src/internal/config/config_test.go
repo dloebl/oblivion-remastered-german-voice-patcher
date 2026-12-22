@@ -39,6 +39,9 @@ INVALID_LINE
 
 func TestLoadFromRepoRoot(t *testing.T) {
 	repoRoot := filepath.Join("..", "..", "..", "..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "config", "settings.txt")); err != nil {
+		t.Skipf("local config/settings.txt not present: %v", err)
+	}
 	cfg, err := Load(repoRoot)
 	if err != nil {
 		t.Fatalf("Load(%s) failed: %v", repoRoot, err)

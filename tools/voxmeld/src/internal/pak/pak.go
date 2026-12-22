@@ -591,11 +591,11 @@ func (r *Reader) ReadEntry(e Entry) ([]byte, error) {
 	if idx >= 0 && idx < len(r.CompressionMethods) {
 		methodName = r.CompressionMethods[idx]
 	}
-	if !strings.EqualFold(methodName, "Zlib") {
+	if !strings.EqualFold(methodName, "Zlib") && !strings.EqualFold(methodName, "Oodle") {
 		return nil, fmt.Errorf("unsupported compression method %d (%q) for %s", method, methodName, e.Path)
 	}
 
-	// Zlib compressed: header has block count (uint32) + blocks[] + encrypted (1) + blockSize (4).
+	// Compressed header: block count (uint32) + blocks[] (start, end uint64).
 	var blockCount uint32
 	if err := binary.Read(bytes.NewReader(baseHdr[48:52]), binary.LittleEndian, &blockCount); err != nil {
 		return nil, err
@@ -604,7 +604,14 @@ func (r *Reader) ReadEntry(e Entry) ([]byte, error) {
 	if _, err := r.file.ReadAt(blocksBuf, int64(e.Offset)+52); err != nil {
 		return nil, err
 	}
+	blockSize := uint32(0)
+	var bsBuf [4]byte
+	if _, err := r.file.ReadAt(bsBuf[:], int64(e.Offset)+52+int64(blockCount)*16+1); err == nil {
+		blockSize = binary.LittleEndian.Uint32(bsBuf[:])
+	}
+
 	out := make([]byte, 0, e.UncompressedSize)
+	remaining := e.UncompressedSize
 	for i := uint32(0); i < blockCount; i++ {
 		start := binary.LittleEndian.Uint64(blocksBuf[i*16 : i*16+8])
 		end := binary.LittleEndian.Uint64(blocksBuf[i*16+8 : i*16+16])
@@ -612,6 +619,21 @@ func (r *Reader) ReadEntry(e Entry) ([]byte, error) {
 		if _, err := r.file.ReadAt(comp, int64(e.Offset+start)); err != nil {
 			return nil, err
 		}
+
+		if strings.EqualFold(methodName, "Oodle") {
+			want := remaining
+			if blockSize > 0 && uint64(blockSize) < want {
+				want = uint64(blockSize)
+			}
+			chunk, err := decompressOodle(comp, int(want))
+			if err != nil {
+				return nil, fmt.Errorf("oodle decompress %s block %d: %w", e.Path, i, err)
+			}
+			out = append(out, chunk...)
+			remaining -= uint64(len(chunk))
+			continue
+		}
+
 		zr, err := zlib.NewReader(bytes.NewReader(comp))
 		if err != nil {
 			return nil, err
@@ -622,6 +644,7 @@ func (r *Reader) ReadEntry(e Entry) ([]byte, error) {
 			return nil, err
 		}
 		out = append(out, chunk...)
+		remaining -= uint64(len(chunk))
 	}
 	return out, nil
 }

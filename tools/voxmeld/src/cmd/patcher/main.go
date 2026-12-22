@@ -5,8 +5,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/dloebl/voxmeld/internal/bnk"
 	"github.com/dloebl/voxmeld/internal/bsa"
@@ -18,12 +23,21 @@ import (
 
 func main() {
 	repoRoot := flag.String("root", ".", "path to patcher repository root")
-	phase := flag.String("phase", "check", "phase to run: check, bsa, wem, pak")
+	phase := flag.String("phase", "check", "phase to run: check, bsa, wem, pak, all, verify, diff-bsa")
 	inputFile := flag.String("in", "", "input audio/video file (for -phase wem)")
-	outputFile := flag.String("out", "", "output .wem file (for -phase wem)")
+	outputFile := flag.String("out", "", "output file (for -phase wem) or Mod output directory (for bsa/pak/all)")
+	obreDir := flag.String("obre", "", "override DIRECTORY_OBRE")
+	origDir := flag.String("orig", "", "override DIRECTORY_ORIGINAL")
+	backupDir := flag.String("backup", "", "override DIRECTORY_BACKUP")
+	bitrate := flag.String("bitrate", "", "override OPUS_BITRATE (e.g. 96k)")
+	gainDB := flag.String("gain", "", "override OPUS_GAIN_DB (e.g. -4.6)")
+	workers := flag.Int("workers", runtime.NumCPU(), "parallel ffmpeg workers for pak/all")
+	pakPathFlag := flag.String("pak", "", "path to .pak file (for -phase verify)")
+	baselineDir := flag.String("baseline", "", "path to baseline Mod/BSA directory (for -phase diff-bsa)")
+	ignoreMismatch := flag.Bool("ignore-mismatch", false, "ignore original BSA size mismatch")
 	flag.Parse()
 
-	cfg, err := config.Load(*repoRoot)
+	cfg, err := loadConfigWithOverrides(*repoRoot, *obreDir, *origDir, *backupDir, *bitrate, *gainDB, *ignoreMismatch)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		os.Exit(1)
@@ -35,6 +49,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	modRoot := filepath.Join(cfg.RepoRoot, "Mod")
+	if *outputFile != "" && *phase != "wem" {
+		modRoot = *outputFile
+	}
+
+	start := time.Now()
 	switch *phase {
 	case "check":
 		fmt.Printf("Oblivion Remastered German Voice Patcher (%s)\n", cfg.Version)
@@ -48,7 +68,7 @@ func main() {
 		fmt.Printf("  Race alts:       %d\n", len(eng.RaceAlternatives))
 		fmt.Printf("  Replacements:    %d (optional: %d)\n", len(eng.Replacements), len(eng.ReplacementsOptional))
 	case "bsa":
-		if err := runPhaseBSA(cfg, eng); err != nil {
+		if err := runPhaseBSA(cfg, eng, modRoot); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
@@ -58,17 +78,227 @@ func main() {
 			os.Exit(1)
 		}
 	case "pak":
-		if err := runPhasePAK(cfg, eng); err != nil {
+		if err := runPhasePAK(cfg, eng, modRoot, *workers); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			os.Exit(1)
+		}
+	case "all":
+		if err := runPhaseBSA(cfg, eng, modRoot); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: BSA phase failed: %v\n", err)
+			os.Exit(1)
+		}
+		if err := runPhasePAK(cfg, eng, modRoot, *workers); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: PAK phase failed: %v\n", err)
+			os.Exit(1)
+		}
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		fmt.Printf("\nALL DONE in %s (HeapAlloc=%.1f MB, TotalAlloc=%.1f MB, Sys=%.1f MB)\n",
+			time.Since(start).Round(time.Millisecond),
+			float64(ms.HeapAlloc)/(1024*1024),
+			float64(ms.TotalAlloc)/(1024*1024),
+			float64(ms.Sys)/(1024*1024))
+	case "verify":
+		targetPak := *pakPathFlag
+		if targetPak == "" {
+			targetPak = filepath.Join(modRoot, "Content", "Paks", "~mods",
+				fmt.Sprintf("german-voices-oblivion-remastered-voxmeld_%s_P.pak", cfg.Version))
+		}
+		if err := runPhaseVerify(targetPak); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			os.Exit(1)
+		}
+	case "diff-bsa":
+		if *baselineDir == "" {
+			fmt.Fprintln(os.Stderr, "ERROR: -baseline <dir> is required for -phase diff-bsa")
+			os.Exit(2)
+		}
+		newDir := filepath.Join(modRoot, "Content", "Dev", "ObvData", "Data")
+		if err := runPhaseDiffBSA(*baselineDir, newDir); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check, bsa, wem, pak)\n", *phase)
+		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check, bsa, wem, pak, all, verify, diff-bsa)\n", *phase)
 		os.Exit(2)
 	}
 }
 
-func runPhasePAK(cfg *config.Config, eng *mapping.Engine) error {
+func loadConfigWithOverrides(repoRoot, obre, orig, backup, bitrate, gain string, ignoreMismatch bool) (*config.Config, error) {
+	cfg, err := config.Load(repoRoot)
+	if err != nil {
+		// Allow running via CLI flags even when config/settings.txt does not exist.
+		if obre == "" && orig == "" {
+			return nil, err
+		}
+		verBytes, vErr := os.ReadFile(filepath.Join(repoRoot, "config", "version.txt"))
+		if vErr != nil {
+			return nil, fmt.Errorf("read version.txt: %w", vErr)
+		}
+		rawAmounts, aErr := config.ParseKVFile(filepath.Join(repoRoot, "custom", config.DefaultLanguage, "amounts.txt"))
+		if aErr != nil {
+			return nil, fmt.Errorf("read amounts.txt: %w", aErr)
+		}
+		cfg = &config.Config{
+			RepoRoot:    repoRoot,
+			Language:    config.DefaultLanguage,
+			Version:     strings.TrimSpace(string(verBytes)),
+			OpusBitrate: config.DefaultOpusBitrate,
+			OpusGainDB:  config.DefaultOpusGainDB,
+		}
+		fmt.Sscanf(rawAmounts["EXPECTED_SIZE_BASE"], "%d", &cfg.Amounts.ExpectedSizeBase)
+		fmt.Sscanf(rawAmounts["EXPECTED_SIZE_DLC"], "%d", &cfg.Amounts.ExpectedSizeDLC)
+		fmt.Sscanf(rawAmounts["EXPECTED_AMOUNT_AUDIOS"], "%d", &cfg.Amounts.ExpectedAmountAudios)
+		fmt.Sscanf(rawAmounts["EXPECTED_AMOUNT_AUDIOS_WITH_DLC"], "%d", &cfg.Amounts.ExpectedAmountAudiosWithDLC)
+		fmt.Sscanf(rawAmounts["EXPECTED_AMOUNT_BNKS"], "%d", &cfg.Amounts.ExpectedAmountBNKs)
+		fmt.Sscanf(rawAmounts["EXPECTED_AMOUNT_BNKS_WITH_DLC"], "%d", &cfg.Amounts.ExpectedAmountBNKsWithDLC)
+	}
+	if obre != "" {
+		cfg.DirObre = obre
+	}
+	if orig != "" {
+		cfg.DirOriginal = orig
+	}
+	if backup != "" {
+		cfg.DirBackup = backup
+	}
+	if bitrate != "" {
+		cfg.OpusBitrate = bitrate
+	}
+	if gain != "" {
+		cfg.OpusGainDB = gain
+	}
+	if ignoreMismatch {
+		cfg.IgnoreMismatch = true
+	}
+	return cfg, nil
+}
+
+func runPhaseWEM(cfg *config.Config, inPath, outPath string) error {
+	ffmpegPath, err := wem.FindFFmpeg(cfg.RepoRoot)
+	if err != nil {
+		return err
+	}
+	enc, err := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+	if err != nil {
+		return err
+	}
+	if inPath == "" || outPath == "" {
+		fmt.Printf("WEM encoder ready: ffmpeg=%s bitrate=%s gain=%s dB\n", ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+		fmt.Printf("Use -in <audio.mp3|video.bik> -out <output.wem> to encode a single file.\n")
+		return nil
+	}
+	data, err := enc.EncodeFile(context.Background(), inPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		return err
+	}
+	info, err := wem.ValidateWem(data)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Encoded %s -> %s (bytes=%d samples=%d packets=%d preSkip=%d)\n", inPath, outPath, len(data), info.Samples, info.PacketCount, info.PreSkip)
+	return nil
+}
+
+func runPhaseBSA(cfg *config.Config, eng *mapping.Engine, modRoot string) error {
+	t0 := time.Now()
+	origRes, err := cfg.ResolveOriginalBSAs()
+	if err != nil {
+		return err
+	}
+	for _, w := range origRes.Warnings {
+		fmt.Printf("WARN: %s\n", w)
+	}
+
+	remasterPaths, usingBackup, err := cfg.ResolveRemasterBSAs()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[BSA] Opening original BSAs (%d base, %d optional DLC)...\n", len(origRes.Base), len(origRes.OptionalDLC))
+	origPaths := append(append([]string(nil), origRes.Base...), origRes.OptionalDLC...)
+	origSet, err := bsa.OpenSet(origPaths)
+	if err != nil {
+		return err
+	}
+	defer origSet.Close()
+
+	origIndex := eng.BuildOriginalIndex(origSet.AllPaths(), origRes.HasOptionalDLC, func(relPath string) bool {
+		info, err := os.Stat(filepath.Join(cfg.CustomDir(), relPath))
+		return err == nil && !info.IsDir()
+	})
+	stats := mapping.ValidateCounts(origIndex, cfg.ExpectedAudios(origRes.HasOptionalDLC))
+	fmt.Printf("[BSA] Indexed %d German voice files (expected %d, match=%v)\n", stats.ConvertAudios, stats.ExpectedAudios, stats.MatchesExpected)
+
+	outDir := filepath.Join(modRoot, "Content", "Dev", "ObvData", "Data")
+	fmt.Printf("[BSA] Streaming %d Remaster BSAs (backup=%v) -> %s\n", len(remasterPaths), usingBackup, outDir)
+
+	for _, srcPath := range remasterPaths {
+		name := filepath.Base(srcPath)
+		dstPath := filepath.Join(outDir, name)
+		src, err := bsa.Open(srcPath)
+		if err != nil {
+			return fmt.Errorf("open remaster BSA %s: %w", srcPath, err)
+		}
+		ps, err := bsa.PatchCopy(src, dstPath, func(e bsa.Entry) ([]byte, bool, error) {
+			match, ok := eng.MatchRemasterVoice(e.Path, origIndex)
+			if !ok {
+				return nil, false, nil
+			}
+			if match.IsCustom {
+				data, err := os.ReadFile(filepath.Join(cfg.CustomDir(), match.CustomPath))
+				return data, true, err
+			}
+			data, found, err := origSet.ReadFile(match.ArchivePath)
+			if err != nil || !found {
+				return nil, false, err
+			}
+			return data, true, nil
+		})
+		_ = src.Close()
+		if err != nil {
+			return fmt.Errorf("patch BSA %s: %w", name, err)
+		}
+		fmt.Printf("  %-32s total=%5d replaced=%5d copied=%5d bytes=%d\n", name, ps.TotalFiles, ps.ReplacedFiles, ps.CopiedRawFiles, ps.BytesWritten)
+	}
+	fmt.Printf("[BSA] Done in %s\n", time.Since(t0).Round(time.Millisecond))
+	return nil
+}
+
+type encodeJob struct {
+	audioName   string
+	isFile      bool
+	filePath    string
+	isCustom    bool
+	customPath  string
+	archivePath string
+	targets     []resolvedBNK
+}
+
+type resolvedBNK struct {
+	outPath  string // relative to ../../../OblivionRemastered
+	pakKey   string // key in gamePak.Entries (or diskPath if using repak fallback)
+	diskPath string // non-empty when reading extracted BNK from temp dir
+	isVideo  bool
+}
+
+type encodedResult struct {
+	job     encodeJob
+	wemData []byte
+	err     error
+}
+
+func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, workers int) error {
+	t0 := time.Now()
+	if workers < 1 {
+		workers = runtime.NumCPU()
+	}
+
 	origRes, err := cfg.ResolveOriginalBSAs()
 	if err != nil {
 		return err
@@ -104,185 +334,331 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine) error {
 	}
 	defer gamePak.Close()
 
-	outPakPath := filepath.Join(cfg.RepoRoot, "Mod", "Content", "Paks", "~mods",
+	// Check if game PAK uses Oodle and whether we can decompress it in-process.
+	var tempEventDir string
+	usesOodle := false
+	for _, m := range gamePak.CompressionMethods {
+		if strings.EqualFold(m, "Oodle") {
+			usesOodle = true
+			break
+		}
+	}
+	if usesOodle {
+		// Probe one Oodle entry; if oo2core_9_win64.dll isn't present, extract Event tree via repak.exe.
+		for k, e := range gamePak.Entries {
+			if strings.Contains(k, "wwiseaudio/event/") && strings.HasSuffix(k, ".bnk") && e.CompressionMethod != 0 {
+				if _, probeErr := gamePak.ReadEntry(e); probeErr != nil {
+					repakExe := filepath.Join(cfg.RepoRoot, "tools", "repak", "repak.exe")
+					tmpDir, mErr := os.MkdirTemp("", "obre-events-*")
+					if mErr != nil {
+						return fmt.Errorf("create temp event dir: %w", mErr)
+					}
+					defer os.RemoveAll(tmpDir)
+					fmt.Printf("[PAK] Oodle DLL not found; extracting WwiseAudio/Event via repak.exe...\n")
+					cmd := exec.Command(repakExe, "unpack", pakPath, "-o", tmpDir, "-i", "OblivionRemastered/Content/WwiseAudio/Event")
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					if err := cmd.Run(); err != nil {
+						return fmt.Errorf("repak unpack events failed: %w", err)
+					}
+					tempEventDir = tmpDir
+				}
+				break
+			}
+		}
+	}
+
+	resolveBNK := func(relPath string) (pakKey string, diskPath string, ok bool) {
+		// Try both direct path and OblivionRemastered/ prefix (MountPoint ../../../).
+		for _, candidate := range []string{relPath, "OblivionRemastered/" + relPath} {
+			key := strings.ToLower(candidate)
+			if pe, exists := gamePak.Entries[key]; exists {
+				if tempEventDir != "" {
+					return key, filepath.Join(tempEventDir, filepath.FromSlash(pe.Path)), true
+				}
+				return key, "", true
+			}
+		}
+		return "", "", false
+	}
+
+	var jobs []encodeJob
+	// 1. Intro & Outro videos (BIK)
+	for _, vid := range []struct {
+		src  string
+		name string
+	}{
+		{filepath.Join(cfg.DirOriginal, "Video", "OblivionIntro.bik"), "scripted_intro_play.bik"},
+		{filepath.Join(cfg.DirOriginal, "Video", "OblivionOutro.bik"), "scripted_outro_play.bik"},
+	} {
+		if _, err := os.Stat(vid.src); err != nil {
+			continue
+		}
+		cands := bnk.ExpandTargets(vid.name)
+		var rts []resolvedBNK
+		for _, c := range cands {
+			if pk, dp, ok := resolveBNK(c.PrimaryPath); ok {
+				rts = append(rts, resolvedBNK{outPath: c.PrimaryPath, pakKey: pk, diskPath: dp, isVideo: true})
+			}
+		}
+		if len(rts) > 0 {
+			jobs = append(jobs, encodeJob{audioName: vid.name, isFile: true, filePath: vid.src, targets: rts})
+		}
+	}
+
+	// 2. German voice MP3s from original BSAs / custom overrides
+	for _, entry := range origIndex {
+		if entry.ConvertName == "" {
+			continue
+		}
+		cands := bnk.ExpandTargets(entry.ConvertName)
+		var rts []resolvedBNK
+		for _, c := range cands {
+			if pk, dp, ok := resolveBNK(c.PrimaryPath); ok {
+				rts = append(rts, resolvedBNK{outPath: c.PrimaryPath, pakKey: pk, diskPath: dp, isVideo: c.IsVideo})
+				continue
+			}
+			if c.FallbackPath != "" {
+				if pk, dp, ok := resolveBNK(c.FallbackPath); ok {
+					rts = append(rts, resolvedBNK{outPath: c.FallbackPath, pakKey: pk, diskPath: dp, isVideo: c.IsVideo})
+				}
+			}
+		}
+		if len(rts) == 0 {
+			continue
+		}
+		jobs = append(jobs, encodeJob{
+			audioName:   entry.ConvertName,
+			isCustom:    entry.IsCustom,
+			customPath:  entry.CustomPath,
+			archivePath: entry.ArchivePath,
+			targets:     rts,
+		})
+	}
+
+	fmt.Printf("[PAK] Prepared %d audio encode jobs (%d workers, bitrate=%s, gain=%s dB)\n",
+		len(jobs), workers, cfg.OpusBitrate, cfg.OpusGainDB)
+
+	outPakPath := filepath.Join(modRoot, "Content", "Paks", "~mods",
 		fmt.Sprintf("german-voices-oblivion-remastered-voxmeld_%s_P.pak", cfg.Version))
 	pw, err := pak.Create(outPakPath, "../../../OblivionRemastered")
 	if err != nil {
 		return fmt.Errorf("create output pak: %w", err)
 	}
 
-	ctx := context.Background()
-	writtenBNKs := 0
-	for _, entry := range origIndex {
-		if entry.ConvertName == "" {
-			continue
-		}
-		targets := bnk.ExpandTargets(entry.ConvertName)
-		if len(targets) == 0 {
-			continue
-		}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-		// Resolve matching BNK entries before spending CPU encoding audio.
-		type resolvedTarget struct {
-			cand     bnk.Candidate
-			pakEntry pak.Entry
-		}
-		var resolved []resolvedTarget
-		for _, t := range targets {
-			if pe, ok := gamePak.Entries[strings.ToLower(t.PrimaryPath)]; ok {
-				resolved = append(resolved, resolvedTarget{cand: t, pakEntry: pe})
-				continue
-			}
-			if t.FallbackPath != "" {
-				if pe, ok := gamePak.Entries[strings.ToLower(t.FallbackPath)]; ok {
-					resolved = append(resolved, resolvedTarget{cand: t, pakEntry: pe})
+	jobCh := make(chan encodeJob, workers*2)
+	resCh := make(chan encodedResult, workers*2)
+
+	var wg sync.WaitGroup
+	var bsaMu sync.Mutex // archive Reader.ReadAt is safe, but zlib/buffer pool safety is trivial with lock around ReadFile only
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobCh {
+				var (
+					wemData []byte
+					err     error
+				)
+				if j.isFile {
+					wemData, err = enc.EncodeFile(ctx, j.filePath)
+				} else {
+					var mp3Data []byte
+					if j.isCustom {
+						mp3Data, err = os.ReadFile(filepath.Join(cfg.CustomDir(), j.customPath))
+					} else {
+						bsaMu.Lock()
+						var found bool
+						mp3Data, found, err = origSet.ReadFile(j.archivePath)
+						bsaMu.Unlock()
+						if err == nil && !found {
+							err = fmt.Errorf("missing archive entry %s", j.archivePath)
+						}
+					}
+					if err == nil {
+						wemData, err = enc.EncodeBytes(ctx, mp3Data)
+					}
 				}
+				resCh <- encodedResult{job: j, wemData: wemData, err: err}
 			}
+		}()
+	}
+
+	go func() {
+		for _, j := range jobs {
+			jobCh <- j
 		}
-		if len(resolved) == 0 {
+		close(jobCh)
+		wg.Wait()
+		close(resCh)
+	}()
+
+	var (
+		doneAudios   int32
+		writtenBNKs  int
+		writtenWEMs  int
+		skippedWEMs  int
+		encodeErrs   int
+		writtenMedia = make(map[string]bool)
+	)
+	total := len(jobs)
+	lastPrint := time.Now()
+	for r := range resCh {
+		n := int(atomic.AddInt32(&doneAudios, 1))
+		if r.err != nil {
+			encodeErrs++
+			fmt.Printf("\nWARN: encode %s: %v\n", r.job.audioName, r.err)
 			continue
 		}
-
-		var mp3Data []byte
-		if entry.IsCustom {
-			mp3Data, err = os.ReadFile(filepath.Join(cfg.CustomDir(), entry.CustomPath))
-		} else {
-			var found bool
-			mp3Data, found, err = origSet.ReadFile(entry.ArchivePath)
-			if err == nil && !found {
-				continue
+		for _, rt := range r.job.targets {
+			var rawBNK []byte
+			var readErr error
+			if rt.diskPath != "" {
+				rawBNK, readErr = os.ReadFile(rt.diskPath)
+			} else {
+				rawBNK, readErr = gamePak.ReadEntry(gamePak.Entries[rt.pakKey])
 			}
-		}
-		if err != nil {
-			_ = pw.Close()
-			return fmt.Errorf("read %s: %w", entry.RenamedPath, err)
-		}
-
-		wemData, err := enc.EncodeBytes(ctx, mp3Data)
-		if err != nil {
-			_ = pw.Close()
-			return fmt.Errorf("encode %s: %w", entry.ConvertName, err)
-		}
-
-		for _, rt := range resolved {
-			rawBNK, err := gamePak.ReadEntry(rt.pakEntry)
-			if err != nil {
+			if readErr != nil {
 				_ = pw.Close()
-				return fmt.Errorf("read bnk %s: %w", rt.pakEntry.Path, err)
+				return fmt.Errorf("read bnk %s: %w", rt.outPath, readErr)
 			}
-			patchedBNK, mediaID, err := bnk.Patch(rawBNK, uint32(len(wemData)))
+			patchedBNK, mediaID, err := bnk.Patch(rawBNK, uint32(len(r.wemData)))
 			if err != nil {
 				continue
 			}
-			if err := pw.WriteFile(rt.pakEntry.Path, patchedBNK); err != nil {
+			if err := pw.WriteFile(rt.outPath, patchedBNK); err != nil {
 				_ = pw.Close()
-				return fmt.Errorf("write bnk %s: %w", rt.pakEntry.Path, err)
+				return fmt.Errorf("write bnk %s: %w", rt.outPath, err)
 			}
-			if err := pw.WriteFile(bnk.MediaOutPath(mediaID, rt.cand.IsVideo), wemData); err != nil {
-				_ = pw.Close()
-				return fmt.Errorf("write wem %d: %w", mediaID, err)
+			wemOutPath := bnk.MediaOutPath(mediaID, rt.isVideo)
+			wemKey := strings.ToLower(wemOutPath)
+			if !writtenMedia[wemKey] {
+				if err := pw.WriteFile(wemOutPath, r.wemData); err != nil {
+					_ = pw.Close()
+					return fmt.Errorf("write wem %d: %w", mediaID, err)
+				}
+				writtenMedia[wemKey] = true
+				writtenWEMs++
+			} else {
+				skippedWEMs++
 			}
 			writtenBNKs++
 		}
+		if time.Since(lastPrint) >= 2*time.Second || n == total {
+			fmt.Printf("\r[PAK] %d/%d audio files | %d BNKs | %d WEMs (%d dedup) | %d errors | %s",
+				n, total, writtenBNKs, writtenWEMs, skippedWEMs, encodeErrs, time.Since(t0).Round(time.Second))
+			lastPrint = time.Now()
+		}
 	}
+	fmt.Println()
 
 	if err := pw.Close(); err != nil {
 		return fmt.Errorf("finalize pak: %w", err)
 	}
-	fmt.Printf("Wrote %s (bnks=%d entries=%d)\n", outPakPath, writtenBNKs, pw.EntryCount())
+	fmt.Printf("[PAK] Wrote %s (bnks=%d wems=%d dedup=%d entries=%d errors=%d elapsed=%s)\n",
+		outPakPath, writtenBNKs, writtenWEMs, skippedWEMs, pw.EntryCount(), encodeErrs, time.Since(t0).Round(time.Millisecond))
 	return nil
 }
 
-func runPhaseWEM(cfg *config.Config, inPath, outPath string) error {
-	ffmpegPath, err := wem.FindFFmpeg(cfg.RepoRoot)
+func runPhaseVerify(pakPath string) error {
+	t0 := time.Now()
+	r, err := pak.Open(pakPath)
 	if err != nil {
 		return err
 	}
-	enc, err := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
-	if err != nil {
-		return err
+	defer r.Close()
+
+	checked := 0
+	missing := 0
+	sizeMismatch := 0
+	for _, e := range r.Entries {
+		if !strings.HasSuffix(strings.ToLower(e.Path), ".bnk") {
+			continue
+		}
+		data, err := r.ReadEntry(e)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", e.Path, err)
+		}
+		_, mediaID, fileSize, err := bnk.ReadReference(data)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", e.Path, err)
+		}
+		isVideo := !strings.Contains(strings.ToLower(e.Path), "/english(us)/")
+		wemKey := strings.ToLower(bnk.MediaOutPath(mediaID, isVideo))
+		wemEntry, ok := r.Entries[wemKey]
+		checked++
+		if !ok {
+			missing++
+			continue
+		}
+		if uint64(fileSize) != wemEntry.UncompressedSize {
+			sizeMismatch++
+		}
 	}
-	if inPath == "" || outPath == "" {
-		fmt.Printf("WEM encoder ready: ffmpeg=%s bitrate=%s gain=%s dB\n", ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
-		fmt.Printf("Use -in <audio.mp3|video.bik> -out <output.wem> to encode a single file.\n")
-		return nil
+	fmt.Printf("[VERIFY] %s: checked=%d missing=%d sizeMismatch=%d (%s)\n",
+		pakPath, checked, missing, sizeMismatch, time.Since(t0).Round(time.Millisecond))
+	if missing > 0 || sizeMismatch > 0 {
+		return fmt.Errorf("verification failed: missing=%d sizeMismatch=%d", missing, sizeMismatch)
 	}
-	data, err := enc.EncodeFile(context.Background(), inPath)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
-		return err
-	}
-	info, err := wem.ValidateWem(data)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Encoded %s -> %s (bytes=%d samples=%d packets=%d preSkip=%d)\n", inPath, outPath, len(data), info.Samples, info.PacketCount, info.PreSkip)
 	return nil
 }
 
-func runPhaseBSA(cfg *config.Config, eng *mapping.Engine) error {
-	origRes, err := cfg.ResolveOriginalBSAs()
-	if err != nil {
-		return err
-	}
-	for _, w := range origRes.Warnings {
-		fmt.Printf("WARN: %s\n", w)
-	}
-
-	remasterPaths, usingBackup, err := cfg.ResolveRemasterBSAs()
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Opening original BSAs (%d base, %d optional DLC)...\n", len(origRes.Base), len(origRes.OptionalDLC))
-	origPaths := append(append([]string(nil), origRes.Base...), origRes.OptionalDLC...)
-	origSet, err := bsa.OpenSet(origPaths)
-	if err != nil {
-		return err
-	}
-	defer origSet.Close()
-
-	origIndex := eng.BuildOriginalIndex(origSet.AllPaths(), origRes.HasOptionalDLC, func(relPath string) bool {
-		info, err := os.Stat(filepath.Join(cfg.CustomDir(), relPath))
-		return err == nil && !info.IsDir()
-	})
-	stats := mapping.ValidateCounts(origIndex, cfg.ExpectedAudios(origRes.HasOptionalDLC))
-	fmt.Printf("Indexed %d German voice files (expected %d, match=%v)\n", stats.ConvertAudios, stats.ExpectedAudios, stats.MatchesExpected)
-
-	outDir := filepath.Join(cfg.RepoRoot, "Mod", "Content", "Dev", "ObvData", "Data")
-	fmt.Printf("Streaming %d Remaster BSAs (backup=%v) -> %s\n", len(remasterPaths), usingBackup, outDir)
-
-	for _, srcPath := range remasterPaths {
-		name := filepath.Base(srcPath)
-		dstPath := filepath.Join(outDir, name)
-		src, err := bsa.Open(srcPath)
-		if err != nil {
-			return fmt.Errorf("open remaster BSA %s: %w", srcPath, err)
+func runPhaseDiffBSA(baselineDir, newDir string) error {
+	allNames := append(append([]string(nil), config.BaseBSANames...), config.OptionalDLCBSANames...)
+	totalDiff := 0
+	for _, name := range allNames {
+		bp := filepath.Join(baselineDir, name)
+		np := filepath.Join(newDir, name)
+		if _, err := os.Stat(bp); err != nil {
+			continue
 		}
-		ps, err := bsa.PatchCopy(src, dstPath, func(e bsa.Entry) ([]byte, bool, error) {
-			match, ok := eng.MatchRemasterVoice(e.Path, origIndex)
-			if !ok {
-				return nil, false, nil
-			}
-			if match.IsCustom {
-				data, err := os.ReadFile(filepath.Join(cfg.CustomDir(), match.CustomPath))
-				return data, true, err
-			}
-			data, found, err := origSet.ReadFile(match.ArchivePath)
-			if err != nil || !found {
-				return nil, false, err
-			}
-			return data, true, nil
-		})
-		_ = src.Close()
+		br, err := bsa.Open(bp)
 		if err != nil {
-			return fmt.Errorf("patch BSA %s: %w", name, err)
+			return fmt.Errorf("open baseline %s: %w", name, err)
 		}
-		fmt.Printf("  %-32s total=%5d replaced=%5d copied=%5d bytes=%d\n", name, ps.TotalFiles, ps.ReplacedFiles, ps.CopiedRawFiles, ps.BytesWritten)
+		nr, err := bsa.Open(np)
+		if err != nil {
+			_ = br.Close()
+			return fmt.Errorf("open new %s: %w", name, err)
+		}
+		bm, err := br.HashManifest()
+		if err != nil {
+			_ = br.Close()
+			_ = nr.Close()
+			return err
+		}
+		nm, err := nr.HashManifest()
+		_ = br.Close()
+		_ = nr.Close()
+		if err != nil {
+			return err
+		}
+		diff := 0
+		for k, bv := range bm {
+			if nv, ok := nm[k]; !ok || nv != bv {
+				if diff < 10 {
+					fmt.Printf("    DIFF %s: baseline=%s new=%s\n", k, bv, nv)
+				}
+				diff++
+			}
+		}
+		for k := range nm {
+			if _, ok := bm[k]; !ok {
+				if diff < 10 {
+					fmt.Printf("    EXTRA %s\n", k)
+				}
+				diff++
+			}
+		}
+		totalDiff += diff
+		fmt.Printf("  %-32s entries=%5d diffs=%d\n", name, len(bm), diff)
 	}
+	if totalDiff > 0 {
+		return fmt.Errorf("BSA manifest diff found %d differing entries", totalDiff)
+	}
+	fmt.Println("[DIFF-BSA] 100% byte-identical SHA-256 manifests across all BSAs!")
 	return nil
 }
