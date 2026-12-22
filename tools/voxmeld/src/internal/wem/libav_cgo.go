@@ -407,7 +407,6 @@ typedef struct {
     int fifo_cap;
     ByteBuf data;
     SizeVec sizes;
-    uint8_t *avio_buf;
     int64_t bitrate;
     float gain_lin;
     int complexity;
@@ -427,10 +426,8 @@ static LibavSessionCtx *session_open(int64_t bitrate, float gain_lin, int comple
     s->outPkt = av_packet_alloc();
     s->fifo_cap = 16384;
     s->fifo = (float *)malloc((size_t)s->fifo_cap * sizeof(float));
-    s->avio_buf = (uint8_t *)av_malloc(32768);
-    if (!s->decFrame || !s->encFrame || !s->inPkt || !s->outPkt || !s->fifo || !s->avio_buf) {
+    if (!s->decFrame || !s->encFrame || !s->inPkt || !s->outPkt || !s->fifo) {
         free(s->fifo);
-        av_free(s->avio_buf);
         av_packet_free(&s->outPkt);
         av_packet_free(&s->inPkt);
         av_frame_free(&s->encFrame);
@@ -446,7 +443,6 @@ static LibavSessionCtx *session_open(int64_t bitrate, float gain_lin, int comple
     s->encFrame->nb_samples = 960;
     if (av_frame_get_buffer(s->encFrame, 0) < 0) {
         free(s->fifo);
-        av_free(s->avio_buf);
         av_packet_free(&s->outPkt);
         av_packet_free(&s->inPkt);
         av_frame_free(&s->encFrame);
@@ -462,7 +458,6 @@ static void session_close(LibavSessionCtx *s) {
     free(s->fifo);
     free(s->data.data);
     free(s->sizes.sizes);
-    av_free(s->avio_buf);
     av_packet_free(&s->outPkt);
     av_packet_free(&s->inPkt);
     av_frame_free(&s->encFrame);
@@ -478,14 +473,14 @@ static EncodeResult session_encode_bytes(LibavSessionCtx *s, const uint8_t *buf,
     s->sizes.count = 0;
 
     MemReader reader = { buf, len, 0 };
-    // Reuse avio_buf by handing it to avio_alloc_context and taking it back before avio_context_free.
-    AVIOContext *avio = avio_alloc_context(s->avio_buf, 32768, 0, &reader, mem_read, NULL, mem_seek);
-    if (!avio) { res.err = AVERROR(ENOMEM); return res; }
+    uint8_t *avio_buf = (uint8_t *)av_malloc(32768);
+    if (!avio_buf) { res.err = AVERROR(ENOMEM); return res; }
+    AVIOContext *avio = avio_alloc_context(avio_buf, 32768, 0, &reader, mem_read, NULL, mem_seek);
+    if (!avio) { av_free(avio_buf); res.err = AVERROR(ENOMEM); return res; }
 
     AVFormatContext *fmt = avformat_alloc_context();
     if (!fmt) {
-        s->avio_buf = avio->buffer;
-        avio->buffer = NULL;
+        av_freep(&avio->buffer);
         avio_context_free(&avio);
         res.err = AVERROR(ENOMEM);
         return res;
@@ -496,8 +491,7 @@ static EncodeResult session_encode_bytes(LibavSessionCtx *s, const uint8_t *buf,
     int ret = avformat_open_input(&fmt, NULL, NULL, NULL);
     if (ret < 0) {
         if (fmt) avformat_free_context(fmt);
-        s->avio_buf = avio->buffer;
-        avio->buffer = NULL;
+        av_freep(&avio->buffer);
         avio_context_free(&avio);
         res.err = ret;
         return res;
@@ -666,8 +660,7 @@ cleanup:
     avcodec_free_context(&enc);
     avcodec_free_context(&dec);
     avformat_close_input(&fmt);
-    s->avio_buf = avio->buffer;
-    avio->buffer = NULL;
+    av_freep(&avio->buffer);
     avio_context_free(&avio);
     return res;
 }

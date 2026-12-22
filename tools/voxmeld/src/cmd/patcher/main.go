@@ -85,12 +85,29 @@ func main() {
 			os.Exit(1)
 		}
 	case "all":
-		if err := runPhaseBSA(cfg, eng, modRoot); err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: BSA phase failed: %v\n", err)
+		// BSA patching (~15s I/O) and PAK encoding (~90s CPU) write to disjoint
+		// directories, so run them concurrently to hide the BSA cost completely.
+		var (
+			wg     sync.WaitGroup
+			bsaErr error
+			pakErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			bsaErr = runPhaseBSA(cfg, eng, modRoot)
+		}()
+		go func() {
+			defer wg.Done()
+			pakErr = runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode, *complexity)
+		}()
+		wg.Wait()
+		if bsaErr != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: BSA phase failed: %v\n", bsaErr)
 			os.Exit(1)
 		}
-		if err := runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode, *complexity); err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: PAK phase failed: %v\n", err)
+		if pakErr != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: PAK phase failed: %v\n", pakErr)
 			os.Exit(1)
 		}
 		var ms runtime.MemStats
