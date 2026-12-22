@@ -486,7 +486,6 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 	resCh := make(chan encodedResult, workers*2)
 
 	var wg sync.WaitGroup
-	var bsaMu sync.Mutex // archive Reader.ReadAt is safe, but zlib/buffer pool safety is trivial with lock around ReadFile only
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -503,10 +502,8 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 					if j.isCustom {
 						mp3Data, err = os.ReadFile(filepath.Join(cfg.CustomDir(), j.customPath))
 					} else {
-						bsaMu.Lock()
 						var found bool
 						mp3Data, found, err = origSet.ReadFile(j.archivePath)
-						bsaMu.Unlock()
 						if err == nil && !found {
 							err = fmt.Errorf("missing archive entry %s", j.archivePath)
 						}
