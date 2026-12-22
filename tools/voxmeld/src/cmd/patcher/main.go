@@ -4,14 +4,16 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
+	"github.com/dloebl/voxmeld/internal/bsa"
 	"github.com/dloebl/voxmeld/internal/config"
 	"github.com/dloebl/voxmeld/internal/mapping"
 )
 
 func main() {
 	repoRoot := flag.String("root", ".", "path to patcher repository root")
-	phase := flag.String("phase", "check", "phase to run: check")
+	phase := flag.String("phase", "check", "phase to run: check, bsa")
 	flag.Parse()
 
 	cfg, err := config.Load(*repoRoot)
@@ -38,8 +40,75 @@ func main() {
 		fmt.Printf("  Folder renames:  %d\n", len(eng.FolderMap))
 		fmt.Printf("  Race alts:       %d\n", len(eng.RaceAlternatives))
 		fmt.Printf("  Replacements:    %d (optional: %d)\n", len(eng.Replacements), len(eng.ReplacementsOptional))
+	case "bsa":
+		if err := runPhaseBSA(cfg, eng); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check)\n", *phase)
+		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check, bsa)\n", *phase)
 		os.Exit(2)
 	}
+}
+
+func runPhaseBSA(cfg *config.Config, eng *mapping.Engine) error {
+	origRes, err := cfg.ResolveOriginalBSAs()
+	if err != nil {
+		return err
+	}
+	for _, w := range origRes.Warnings {
+		fmt.Printf("WARN: %s\n", w)
+	}
+
+	remasterPaths, usingBackup, err := cfg.ResolveRemasterBSAs()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Opening original BSAs (%d base, %d optional DLC)...\n", len(origRes.Base), len(origRes.OptionalDLC))
+	origPaths := append(append([]string(nil), origRes.Base...), origRes.OptionalDLC...)
+	origSet, err := bsa.OpenSet(origPaths)
+	if err != nil {
+		return err
+	}
+	defer origSet.Close()
+
+	origIndex := eng.BuildOriginalIndex(origSet.AllPaths(), origRes.HasOptionalDLC, func(relPath string) bool {
+		info, err := os.Stat(filepath.Join(cfg.CustomDir(), relPath))
+		return err == nil && !info.IsDir()
+	})
+	stats := mapping.ValidateCounts(origIndex, cfg.ExpectedAudios(origRes.HasOptionalDLC))
+	fmt.Printf("Indexed %d German voice files (expected %d, match=%v)\n", stats.ConvertAudios, stats.ExpectedAudios, stats.MatchesExpected)
+
+	outDir := filepath.Join(cfg.RepoRoot, "Mod", "Content", "Dev", "ObvData", "Data")
+	fmt.Printf("Streaming %d Remaster BSAs (backup=%v) -> %s\n", len(remasterPaths), usingBackup, outDir)
+
+	for _, srcPath := range remasterPaths {
+		name := filepath.Base(srcPath)
+		dstPath := filepath.Join(outDir, name)
+		src, err := bsa.Open(srcPath)
+		if err != nil {
+			return fmt.Errorf("open remaster BSA %s: %w", srcPath, err)
+		}
+		ps, err := bsa.PatchCopy(src, dstPath, func(e bsa.Entry) ([]byte, bool, error) {
+			match, ok := eng.MatchRemasterVoice(e.Path, origIndex)
+			if !ok {
+				return nil, false, nil
+			}
+			if match.IsCustom {
+				data, err := os.ReadFile(filepath.Join(cfg.CustomDir(), match.CustomPath))
+				return data, true, err
+			}
+			data, found, err := origSet.ReadFile(match.ArchivePath)
+			if err != nil || !found {
+				return nil, false, err
+			}
+			return data, true, nil
+		})
+		_ = src.Close()
+		if err != nil {
+			return fmt.Errorf("patch BSA %s: %w", name, err)
+		}
+		fmt.Printf("  %-32s total=%5d replaced=%5d copied=%5d bytes=%d\n", name, ps.TotalFiles, ps.ReplacedFiles, ps.CopiedRawFiles, ps.BytesWritten)
+	}
+	return nil
 }
