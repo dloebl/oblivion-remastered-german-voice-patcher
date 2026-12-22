@@ -15,7 +15,7 @@ jobs:
           - name: "Linux"
             os: ubuntu-24.04
           - name: "macOS"
-            os: macos-14
+            os: macos-15
           - name: "Windows"
             os: windows-2022
 
