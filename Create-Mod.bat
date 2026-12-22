@@ -54,6 +54,7 @@ set "DLC_4=DLCVilelair"
 
 echo STEP: Building mod with streaming patcher (no tmp folder needed)...
 echo.
+set "PATH=%~dp0tools\sound2wem\ffmpeg-master-latest-win64-gpl-shared\bin;%PATH%"
 "%~dp0tools\voxmeld\patcher.exe" -root "%~dp0." -phase all -out "%~dp0Mod"
 if errorlevel 1 (
     echo.

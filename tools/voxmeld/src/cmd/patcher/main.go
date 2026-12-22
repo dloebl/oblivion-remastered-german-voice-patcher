@@ -31,7 +31,8 @@ func main() {
 	backupDir := flag.String("backup", "", "override DIRECTORY_BACKUP")
 	bitrate := flag.String("bitrate", "", "override OPUS_BITRATE (e.g. 96k)")
 	gainDB := flag.String("gain", "", "override OPUS_GAIN_DB (e.g. -4.6)")
-	workers := flag.Int("workers", runtime.NumCPU(), "parallel ffmpeg workers for pak/all")
+	workers := flag.Int("workers", runtime.NumCPU(), "parallel encode workers for pak/all")
+	encoderMode := flag.String("encoder", "libav", "audio encoder backend: libav (in-process), pipe (ffmpeg.exe)")
 	pakPathFlag := flag.String("pak", "", "path to .pak file (for -phase verify)")
 	baselineDir := flag.String("baseline", "", "path to baseline Mod/BSA directory (for -phase diff-bsa)")
 	ignoreMismatch := flag.Bool("ignore-mismatch", false, "ignore original BSA size mismatch")
@@ -73,12 +74,12 @@ func main() {
 			os.Exit(1)
 		}
 	case "wem":
-		if err := runPhaseWEM(cfg, *inputFile, *outputFile); err != nil {
+		if err := runPhaseWEM(cfg, *encoderMode, *inputFile, *outputFile); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
 	case "pak":
-		if err := runPhasePAK(cfg, eng, modRoot, *workers); err != nil {
+		if err := runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
@@ -87,7 +88,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "ERROR: BSA phase failed: %v\n", err)
 			os.Exit(1)
 		}
-		if err := runPhasePAK(cfg, eng, modRoot, *workers); err != nil {
+		if err := runPhasePAK(cfg, eng, modRoot, *workers, *encoderMode); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: PAK phase failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -174,17 +175,45 @@ func loadConfigWithOverrides(repoRoot, obre, orig, backup, bitrate, gain string,
 	return cfg, nil
 }
 
-func runPhaseWEM(cfg *config.Config, inPath, outPath string) error {
-	ffmpegPath, err := wem.FindFFmpeg(cfg.RepoRoot)
-	if err != nil {
-		return err
+func createEncoder(cfg *config.Config, mode string) (wem.Encoder, string, error) {
+	switch strings.ToLower(mode) {
+	case "libav":
+		enc, err := wem.NewLibavEncoder(cfg.OpusBitrate, cfg.OpusGainDB)
+		if err == nil {
+			return enc, "libav (in-process)", nil
+		}
+		// Graceful fallback to ffmpeg.exe pipe if CGO libav isn't compiled in.
+		ffmpegPath, fErr := wem.FindFFmpeg(cfg.RepoRoot)
+		if fErr != nil {
+			return nil, "", fmt.Errorf("libav: %v; pipe fallback: %w", err, fErr)
+		}
+		pe, fErr := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+		if fErr != nil {
+			return nil, "", fErr
+		}
+		return pe, "ffmpeg pipe (fallback)", nil
+	case "pipe":
+		ffmpegPath, err := wem.FindFFmpeg(cfg.RepoRoot)
+		if err != nil {
+			return nil, "", err
+		}
+		pe, err := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+		if err != nil {
+			return nil, "", err
+		}
+		return pe, "ffmpeg pipe", nil
+	default:
+		return nil, "", fmt.Errorf("unknown encoder %q (available: libav, pipe)", mode)
 	}
-	enc, err := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+}
+
+func runPhaseWEM(cfg *config.Config, mode, inPath, outPath string) error {
+	enc, label, err := createEncoder(cfg, mode)
 	if err != nil {
 		return err
 	}
 	if inPath == "" || outPath == "" {
-		fmt.Printf("WEM encoder ready: ffmpeg=%s bitrate=%s gain=%s dB\n", ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+		fmt.Printf("WEM encoder ready: backend=%s bitrate=%s gain=%s dB\n", label, cfg.OpusBitrate, cfg.OpusGainDB)
 		fmt.Printf("Use -in <audio.mp3|video.bik> -out <output.wem> to encode a single file.\n")
 		return nil
 	}
@@ -293,7 +322,7 @@ type encodedResult struct {
 	err     error
 }
 
-func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, workers int) error {
+func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, workers int, encoderMode string) error {
 	t0 := time.Now()
 	if workers < 1 {
 		workers = runtime.NumCPU()
@@ -307,11 +336,7 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 	if err != nil {
 		return err
 	}
-	ffmpegPath, err := wem.FindFFmpeg(cfg.RepoRoot)
-	if err != nil {
-		return err
-	}
-	enc, err := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+	enc, encLabel, err := createEncoder(cfg, encoderMode)
 	if err != nil {
 		return err
 	}
@@ -436,8 +461,8 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 		})
 	}
 
-	fmt.Printf("[PAK] Prepared %d audio encode jobs (%d workers, bitrate=%s, gain=%s dB)\n",
-		len(jobs), workers, cfg.OpusBitrate, cfg.OpusGainDB)
+	fmt.Printf("[PAK] Prepared %d audio encode jobs (%d workers, backend=%s, bitrate=%s, gain=%s dB)\n",
+		len(jobs), workers, encLabel, cfg.OpusBitrate, cfg.OpusGainDB)
 
 	outPakPath := filepath.Join(modRoot, "Content", "Paks", "~mods",
 		fmt.Sprintf("german-voices-oblivion-remastered-voxmeld_%s_P.pak", cfg.Version))

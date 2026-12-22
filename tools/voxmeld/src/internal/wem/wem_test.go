@@ -173,3 +173,57 @@ func TestFFmpegStreamingEncodeEndToEnd(t *testing.T) {
 		t.Fatalf("ValidateWem(EncodeFile) failed: %v", err)
 	}
 }
+
+func TestLibavInProcessEncoder(t *testing.T) {
+	repoRoot := filepath.Join("..", "..", "..", "..", "..")
+	ffmpegPath, err := FindFFmpeg(repoRoot)
+	if err != nil {
+		t.Skipf("ffmpeg not available: %v", err)
+	}
+
+	genCmd := exec.Command(ffmpegPath,
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-ac", "1", "-ar", "44100",
+		"-b:a", "64k",
+		"-f", "mp3", "pipe:1",
+	)
+	mp3Bytes, err := genCmd.Output()
+	if err != nil {
+		t.Fatalf("generate test MP3 failed: %v", err)
+	}
+
+	enc, err := NewLibavEncoder("96k", "-4.6")
+	if err != nil {
+		t.Fatalf("NewLibavEncoder: %v", err)
+	}
+
+	// EncodeBytes (in-memory)
+	wemBytes, err := enc.EncodeBytes(context.Background(), mp3Bytes)
+	if err != nil {
+		t.Fatalf("Libav EncodeBytes failed: %v", err)
+	}
+	info, err := ValidateWem(wemBytes)
+	if err != nil {
+		t.Fatalf("ValidateWem(Libav EncodeBytes): %v", err)
+	}
+	if info.Samples < 45000 || info.Samples > 52000 {
+		t.Errorf("unexpected samples: %d", info.Samples)
+	}
+	if info.PacketCount < 48 || info.PacketCount > 55 {
+		t.Errorf("unexpected packets: %d", info.PacketCount)
+	}
+
+	// EncodeFile
+	tmpMP3 := filepath.Join(t.TempDir(), "test.mp3")
+	if err := os.WriteFile(tmpMP3, mp3Bytes, 0o644); err != nil {
+		t.Fatalf("write temp mp3: %v", err)
+	}
+	wemFileBytes, err := enc.EncodeFile(context.Background(), tmpMP3)
+	if err != nil {
+		t.Fatalf("Libav EncodeFile failed: %v", err)
+	}
+	if _, err := ValidateWem(wemFileBytes); err != nil {
+		t.Fatalf("ValidateWem(Libav EncodeFile): %v", err)
+	}
+}
