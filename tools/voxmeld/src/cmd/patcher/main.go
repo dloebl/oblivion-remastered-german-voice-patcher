@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -9,11 +10,14 @@ import (
 	"github.com/dloebl/voxmeld/internal/bsa"
 	"github.com/dloebl/voxmeld/internal/config"
 	"github.com/dloebl/voxmeld/internal/mapping"
+	"github.com/dloebl/voxmeld/internal/wem"
 )
 
 func main() {
 	repoRoot := flag.String("root", ".", "path to patcher repository root")
-	phase := flag.String("phase", "check", "phase to run: check, bsa")
+	phase := flag.String("phase", "check", "phase to run: check, bsa, wem")
+	inputFile := flag.String("in", "", "input audio/video file (for -phase wem)")
+	outputFile := flag.String("out", "", "output .wem file (for -phase wem)")
 	flag.Parse()
 
 	cfg, err := config.Load(*repoRoot)
@@ -45,10 +49,47 @@ func main() {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}
+	case "wem":
+		if err := runPhaseWEM(cfg, *inputFile, *outputFile); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check, bsa)\n", *phase)
+		fmt.Fprintf(os.Stderr, "ERROR: unknown phase %q (available: check, bsa, wem)\n", *phase)
 		os.Exit(2)
 	}
+}
+
+func runPhaseWEM(cfg *config.Config, inPath, outPath string) error {
+	ffmpegPath, err := wem.FindFFmpeg(cfg.RepoRoot)
+	if err != nil {
+		return err
+	}
+	enc, err := wem.NewFFmpegEncoder(ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+	if err != nil {
+		return err
+	}
+	if inPath == "" || outPath == "" {
+		fmt.Printf("WEM encoder ready: ffmpeg=%s bitrate=%s gain=%s dB\n", ffmpegPath, cfg.OpusBitrate, cfg.OpusGainDB)
+		fmt.Printf("Use -in <audio.mp3|video.bik> -out <output.wem> to encode a single file.\n")
+		return nil
+	}
+	data, err := enc.EncodeFile(context.Background(), inPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		return err
+	}
+	info, err := wem.ValidateWem(data)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Encoded %s -> %s (bytes=%d samples=%d packets=%d preSkip=%d)\n", inPath, outPath, len(data), info.Samples, info.PacketCount, info.PreSkip)
+	return nil
 }
 
 func runPhaseBSA(cfg *config.Config, eng *mapping.Engine) error {
