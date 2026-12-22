@@ -225,6 +225,20 @@ func TestRoundTripAndPatchCopy(t *testing.T) {
 	}
 }
 
+func TestDecodeBSANameLatin1(t *testing.T) {
+	// Windows-1252 / ISO-8859-1 byte 0xFC for 'ü' in "dunkler verführer"
+	raw := append([]byte("sound\\voice\\oblivion.esm\\dunkler verf"), 0xFC)
+	raw = append(raw, []byte("hrer\\f\x00")...)
+	got := decodeBSAName(raw)
+	want := `sound\voice\oblivion.esm\dunkler verführer\f`
+	if got != want {
+		t.Errorf("decodeBSAName = %q, want %q", got, want)
+	}
+	if gotASCII := decodeBSAName([]byte("plain/ascii\x00")); gotASCII != "plain/ascii" {
+		t.Errorf("decodeBSAName(ascii) = %q, want plain/ascii", gotASCII)
+	}
+}
+
 func TestBSArchReadback(t *testing.T) {
 	bsarchPath := filepath.Join("..", "..", "..", "..", "BSArch", "BSArch.exe")
 	if _, err := os.Stat(bsarchPath); err != nil {

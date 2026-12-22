@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -184,7 +185,7 @@ func parseIndex(f *os.File, path string) (*Reader, error) {
 			if _, err := io.ReadFull(f, nameBuf); err != nil {
 				return nil, fmt.Errorf("read folder %d name: %w", i, err)
 			}
-			folderName = strings.TrimRight(string(nameBuf), "\x00")
+			folderName = decodeBSAName(nameBuf)
 		}
 		folders[i] = Folder{
 			Name:    folderName,
@@ -253,12 +254,29 @@ func parseIndex(f *os.File, path string) (*Reader, error) {
 	}, nil
 }
 
+// decodeBSAName decodes a null-terminated TES4 BSA name.
+// TES4 archives use single-byte Windows-1252 / ISO-8859-1 (e.g. 0xFC for 'ü'
+// in "dunkler verführer"), which is converted to valid UTF-8 so lookups against
+// UTF-8 mapping tables match.
+func decodeBSAName(raw []byte) string {
+	s := strings.TrimRight(string(raw), "\x00")
+	if utf8.ValidString(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		b.WriteRune(rune(s[i]))
+	}
+	return b.String()
+}
+
 func splitNullStrings(block []byte, expected int) []string {
 	out := make([]string, 0, expected)
 	start := 0
 	for i, b := range block {
 		if b == 0 {
-			out = append(out, string(block[start:i]))
+			out = append(out, decodeBSAName(block[start:i]))
 			start = i + 1
 			if expected > 0 && len(out) == expected {
 				break
