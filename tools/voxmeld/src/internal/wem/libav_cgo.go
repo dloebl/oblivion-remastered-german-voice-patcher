@@ -352,13 +352,19 @@ static EncodeResult encode_bytes_libav(const uint8_t *buf, int len, int64_t bitr
     if (!avio) { av_free(avio_buf); res.err = AVERROR(ENOMEM); return res; }
 
     AVFormatContext *fmt = avformat_alloc_context();
-    if (!fmt) { avio_context_free(&avio); res.err = AVERROR(ENOMEM); return res; }
+    if (!fmt) {
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        res.err = AVERROR(ENOMEM);
+        return res;
+    }
     fmt->pb = avio;
     fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
 
     int ret = avformat_open_input(&fmt, NULL, NULL, NULL);
     if (ret < 0) {
         if (fmt) avformat_free_context(fmt);
+        av_freep(&avio->buffer);
         avio_context_free(&avio);
         res.err = ret;
         return res;
@@ -366,6 +372,7 @@ static EncodeResult encode_bytes_libav(const uint8_t *buf, int len, int64_t bitr
 
     res = encode_internal(fmt, bitrate, gain_lin);
     avformat_close_input(&fmt);
+    av_freep(&avio->buffer);
     avio_context_free(&avio);
     return res;
 }

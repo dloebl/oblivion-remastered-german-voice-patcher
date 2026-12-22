@@ -316,9 +316,17 @@ type resolvedBNK struct {
 	isVideo  bool
 }
 
+type preparedBNK struct {
+	outPath    string
+	wemOutPath string
+	isVideo    bool
+	data       []byte
+}
+
 type encodedResult struct {
 	job     encodeJob
 	wemData []byte
+	bnks    []preparedBNK
 	err     error
 }
 
@@ -507,7 +515,34 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 						wemData, err = enc.EncodeBytes(ctx, mp3Data)
 					}
 				}
-				resCh <- encodedResult{job: j, wemData: wemData, err: err}
+				var bnks []preparedBNK
+				if err == nil {
+					bnks = make([]preparedBNK, 0, len(j.targets))
+					for _, rt := range j.targets {
+						var rawBNK []byte
+						var readErr error
+						if rt.diskPath != "" {
+							rawBNK, readErr = os.ReadFile(rt.diskPath)
+						} else {
+							rawBNK, readErr = gamePak.ReadEntry(gamePak.Entries[rt.pakKey])
+						}
+						if readErr != nil {
+							err = fmt.Errorf("read bnk %s: %w", rt.outPath, readErr)
+							break
+						}
+						patchedBNK, mediaID, pErr := bnk.Patch(rawBNK, uint32(len(wemData)))
+						if pErr != nil {
+							continue
+						}
+						bnks = append(bnks, preparedBNK{
+							outPath:    rt.outPath,
+							wemOutPath: bnk.MediaOutPath(mediaID, rt.isVideo),
+							isVideo:    rt.isVideo,
+							data:       patchedBNK,
+						})
+					}
+				}
+				resCh <- encodedResult{job: j, wemData: wemData, bnks: bnks, err: err}
 			}
 		}()
 	}
@@ -538,32 +573,16 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 			fmt.Printf("\nWARN: encode %s: %v\n", r.job.audioName, r.err)
 			continue
 		}
-		for _, rt := range r.job.targets {
-			var rawBNK []byte
-			var readErr error
-			if rt.diskPath != "" {
-				rawBNK, readErr = os.ReadFile(rt.diskPath)
-			} else {
-				rawBNK, readErr = gamePak.ReadEntry(gamePak.Entries[rt.pakKey])
-			}
-			if readErr != nil {
+		for _, pb := range r.bnks {
+			if err := pw.WriteFile(pb.outPath, pb.data); err != nil {
 				_ = pw.Close()
-				return fmt.Errorf("read bnk %s: %w", rt.outPath, readErr)
+				return fmt.Errorf("write bnk %s: %w", pb.outPath, err)
 			}
-			patchedBNK, mediaID, err := bnk.Patch(rawBNK, uint32(len(r.wemData)))
-			if err != nil {
-				continue
-			}
-			if err := pw.WriteFile(rt.outPath, patchedBNK); err != nil {
-				_ = pw.Close()
-				return fmt.Errorf("write bnk %s: %w", rt.outPath, err)
-			}
-			wemOutPath := bnk.MediaOutPath(mediaID, rt.isVideo)
-			wemKey := strings.ToLower(wemOutPath)
+			wemKey := strings.ToLower(pb.wemOutPath)
 			if !writtenMedia[wemKey] {
-				if err := pw.WriteFile(wemOutPath, r.wemData); err != nil {
+				if err := pw.WriteFile(pb.wemOutPath, r.wemData); err != nil {
 					_ = pw.Close()
-					return fmt.Errorf("write wem %d: %w", mediaID, err)
+					return fmt.Errorf("write wem %s: %w", pb.wemOutPath, err)
 				}
 				writtenMedia[wemKey] = true
 				writtenWEMs++
