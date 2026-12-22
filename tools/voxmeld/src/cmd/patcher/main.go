@@ -312,7 +312,8 @@ func runPhaseBSA(cfg *config.Config, eng *mapping.Engine, modRoot string) error 
 		if err != nil {
 			return fmt.Errorf("patch BSA %s: %w", name, err)
 		}
-		fmt.Printf("  %-32s total=%5d replaced=%5d copied=%5d bytes=%d\n", name, ps.TotalFiles, ps.ReplacedFiles, ps.CopiedRawFiles, ps.BytesWritten)
+		fmt.Printf("  %-32s total=%5d replaced=%5d copied=%5d dedup=%5d saved=%.1fMB bytes=%d\n",
+			name, ps.TotalFiles, ps.ReplacedFiles, ps.CopiedRawFiles, ps.DedupFiles, float64(ps.BytesSaved)/(1024*1024), ps.BytesWritten)
 	}
 	fmt.Printf("[BSA] Done in %s\n", time.Since(t0).Round(time.Millisecond))
 	return nil

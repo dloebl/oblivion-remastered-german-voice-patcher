@@ -356,6 +356,8 @@ type PatchStats struct {
 	TotalFiles     int
 	ReplacedFiles  int
 	CopiedRawFiles int
+	DedupFiles     int
+	BytesSaved     int64
 	BytesWritten   int64
 }
 
@@ -452,7 +454,14 @@ func PatchCopy(src *Reader, dstPath string, replaceFn ReplaceFunc) (PatchStats, 
 		}
 	}
 
-	// Stream file payloads sequentially.
+	// Stream file payloads sequentially with content deduplication (equivalent to BSArch -share).
+	type sharedLoc struct {
+		offset  uint32
+		rawSize uint32
+	}
+	const maxDedupSize = 8 * 1024 * 1024
+	seen := make(map[[32]byte]sharedLoc, src.Header.FileCount)
+
 	dataCursor := dataStartOffset
 	updatedEntries := make([][]Entry, folderCount)
 	copyBuf := make([]byte, 64*1024)
@@ -473,32 +482,77 @@ func PatchCopy(src *Reader, dstPath string, replaceFn ReplaceFunc) (PatchStats, 
 				}
 			}
 
-			var outRawSize uint32
+			var (
+				outOffset  uint32
+				outRawSize uint32
+			)
 			if replace {
 				encoded, rawSize, err := EncodeEntryData(e.Folder, e.Name, newData, hdr.ArchiveFlags, e.IsCompressed(hdr.ArchiveFlags))
 				if err != nil {
 					return stats, fmt.Errorf("encode %s: %w", e.Path, err)
 				}
-				if _, err := dst.Write(encoded); err != nil {
-					return stats, err
+				if len(encoded) <= maxDedupSize {
+					sum := sha256.Sum256(encoded)
+					if loc, ok := seen[sum]; ok && loc.rawSize == rawSize {
+						outOffset = loc.offset
+						outRawSize = loc.rawSize
+						stats.DedupFiles++
+						stats.BytesSaved += int64(len(encoded))
+					} else {
+						outOffset = uint32(dataCursor)
+						outRawSize = rawSize
+						if _, err := dst.Write(encoded); err != nil {
+							return stats, err
+						}
+						dataCursor += int64(len(encoded))
+						seen[sum] = sharedLoc{offset: outOffset, rawSize: outRawSize}
+					}
+				} else {
+					outOffset = uint32(dataCursor)
+					outRawSize = rawSize
+					if _, err := dst.Write(encoded); err != nil {
+						return stats, err
+					}
+					dataCursor += int64(len(encoded))
 				}
-				outRawSize = rawSize
-				dataCursor += int64(len(encoded))
 				stats.ReplacedFiles++
 			} else {
 				n := int64(e.DataSize())
-				sr := io.NewSectionReader(src.file, int64(e.Offset), n)
-				written, err := io.CopyBuffer(dst, sr, copyBuf)
-				if err != nil {
-					return stats, fmt.Errorf("copy raw %s: %w", e.Path, err)
+				if n <= maxDedupSize {
+					raw := make([]byte, n)
+					if _, err := src.file.ReadAt(raw, int64(e.Offset)); err != nil && !errors.Is(err, io.EOF) {
+						return stats, fmt.Errorf("read raw %s: %w", e.Path, err)
+					}
+					sum := sha256.Sum256(raw)
+					if loc, ok := seen[sum]; ok && loc.rawSize == e.RawSize {
+						outOffset = loc.offset
+						outRawSize = loc.rawSize
+						stats.DedupFiles++
+						stats.BytesSaved += n
+					} else {
+						outOffset = uint32(dataCursor)
+						outRawSize = e.RawSize
+						if _, err := dst.Write(raw); err != nil {
+							return stats, fmt.Errorf("write raw %s: %w", e.Path, err)
+						}
+						dataCursor += n
+						seen[sum] = sharedLoc{offset: outOffset, rawSize: outRawSize}
+					}
+				} else {
+					outOffset = uint32(dataCursor)
+					outRawSize = e.RawSize
+					sr := io.NewSectionReader(src.file, int64(e.Offset), n)
+					written, err := io.CopyBuffer(dst, sr, copyBuf)
+					if err != nil {
+						return stats, fmt.Errorf("copy raw %s: %w", e.Path, err)
+					}
+					dataCursor += written
 				}
-				outRawSize = e.RawSize
-				dataCursor += written
 				stats.CopiedRawFiles++
 			}
 
 			updated := e
-			updated.Offset = uint32(dataCursor - int64(outRawSize&SizeMask))
+			updated.Offset = outOffset
 			updated.RawSize = outRawSize
 			updatedEntries[i][j] = updated
 		}
