@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -240,6 +241,9 @@ func TestDecodeBSANameLatin1(t *testing.T) {
 }
 
 func TestBSArchReadback(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("BSArch.exe readback test only runs on Windows")
+	}
 	bsarchPath := filepath.Join("..", "..", "..", "..", "BSArch", "BSArch.exe")
 	if _, err := os.Stat(bsarchPath); err != nil {
 		t.Skipf("BSArch.exe not found at %s: %v", bsarchPath, err)

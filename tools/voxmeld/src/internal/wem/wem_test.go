@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -175,6 +176,9 @@ func TestFFmpegStreamingEncodeEndToEnd(t *testing.T) {
 }
 
 func TestLibavInProcessEncoder(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("in-process libav encoder requires CGO on Windows")
+	}
 	repoRoot := filepath.Join("..", "..", "..", "..", "..")
 	ffmpegPath, err := FindFFmpeg(repoRoot)
 	if err != nil {

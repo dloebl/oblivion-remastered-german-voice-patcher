@@ -28,3 +28,6 @@ jobs:
     - name: Build
       working-directory: ./tools/voxmeld/src/
       run: go build -v -o . ./...
+    - name: Test
+      working-directory: ./tools/voxmeld/src/
+      run: go test -v ./...
