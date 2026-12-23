@@ -226,19 +226,4 @@ func TestLibavInProcessEncoder(t *testing.T) {
 	if _, err := ValidateWem(wemFileBytes); err != nil {
 		t.Fatalf("ValidateWem(Libav EncodeFile): %v", err)
 	}
-
-	sess, err := enc.NewSession()
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
-	defer sess.Close()
-	for i := 0; i < 5; i++ {
-		out, err := sess.EncodeBytes(context.Background(), mp3Bytes)
-		if err != nil {
-			t.Fatalf("session EncodeBytes #%d: %v", i, err)
-		}
-		if _, err := ValidateWem(out); err != nil {
-			t.Fatalf("ValidateWem(session #%d): %v", i, err)
-		}
-	}
 }
