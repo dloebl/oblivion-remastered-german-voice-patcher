@@ -1,6 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
 <html>
-<!-- Created by , GNU Texinfo 7.1 -->
+<!-- Created by GNU Texinfo 7.2, https://www.gnu.org/software/texinfo/ -->
   <head>
     <meta charset="utf-8">
     <title>
@@ -19,7 +19,7 @@
 
 <a name="SEC_Top"></a>
 
-<div class="element-contents" id="SEC_Contents">
+<div class="region-contents" id="SEC_Contents">
 <h2 class="contents-heading">Table of Contents</h2>
 
 <div class="contents">
@@ -29,7 +29,7 @@
   <li><a id="toc-Description" href="#Description">2 Description</a></li>
   <li><a id="toc-Options" href="#Options">3 Options</a>
   <ul class="toc-numbered-mark">
-    <li><a id="toc-Stream-specifiers-1" href="#Stream-specifiers-1">3.1 Stream specifiers</a></li>
+    <li><a id="toc-Stream-specifiers" href="#Stream-specifiers-1">3.1 Stream specifiers</a></li>
     <li><a id="toc-Generic-options" href="#Generic-options">3.2 Generic options</a></li>
     <li><a id="toc-AVOptions" href="#AVOptions">3.3 AVOptions</a></li>
     <li><a id="toc-Main-options" href="#Main-options">3.4 Main options</a></li>
@@ -82,7 +82,7 @@ immediately before the option name (after the leading dash). E.g.
 <p>will load a filtergraph description from the file named <samp class="file">filter.script</samp>.
 </p>
 <a class="anchor" id="Stream-specifiers"></a><a name="Stream-specifiers-1"></a>
-<h3 class="section">3.1 Stream specifiers<span class="pull-right"><a class="anchor hidden-xs" href="#Stream-specifiers-1" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Stream-specifiers-1" aria-hidden="true">TOC</a></span></h3>
+<h3 class="section">3.1 Stream specifiers<span class="pull-right"><a class="anchor hidden-xs" href="#Stream-specifiers" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Stream-specifiers" aria-hidden="true">TOC</a></span></h3>
 <p>Some options are applied per-stream, e.g. bitrate or codec. Stream specifiers
 are used to precisely specify which stream(s) a given option belongs to.
 </p>
@@ -167,7 +167,7 @@ input files.
 <p>These options are shared amongst the ff* tools.
 </p>
 <dl class="table">
-<dt><samp class="option">-L</samp></dt>
+<dt><samp class="option">-L, -license</samp></dt>
 <dd><p>Show license.
 </p>
 </dd>
@@ -594,13 +594,13 @@ exactly, so <code class="command">ffplay</code> will seek to the nearest seek po
 <var class="var">pos</var>.
 </p>
 <p><var class="var">pos</var> must be a time duration specification,
-see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
+see <a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
 </p></dd>
 <dt><samp class="option">-t <var class="var">duration</var></samp></dt>
 <dd><p>Play <var class="var">duration</var> seconds of audio/video.
 </p>
 <p><var class="var">duration</var> must be a time duration specification,
-see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
+see <a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
 </p></dd>
 <dt><samp class="option">-bytes</samp></dt>
 <dd><p>Seek by bytes.
@@ -649,6 +649,10 @@ Available values for <var class="var">mode</var> are:
 </p></dd>
 <dt>&lsquo;<samp class="samp">2, rdft</samp>&rsquo;</dt>
 <dd><p>show audio frequency band using RDFT ((Inverse) Real Discrete Fourier Transform)
+</p></dd>
+<dt>&lsquo;<samp class="samp">3, phase</samp>&rsquo;</dt>
+<dd><p>like rdft, with stereo content whose left channel leads in phase shown in
+blue and whose right channel leads shown in yellow
 </p></dd>
 </dl>
 
@@ -796,6 +800,15 @@ determined by the number of available CPUs.
 automatically.
 </p>
 </dd>
+<dt><samp class="option">-video_bg <var class="var">pattern</var></samp></dt>
+<dd><p>Set the video background pattern used for transparent videos. For solid color
+patterns you can use the color name or color code as specified in the
+<a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#color-syntax">Color section in the ffmpeg-utils(1) manual</a>.
+You can also use the special <code class="code">tiles</code> keyword for a checker board style
+pattern. This is also the default. The <code class="code">none</code> pattern does rendering
+without alpha blending effectively ignoring alpha channel.
+</p>
+</dd>
 </dl>
 
 <a name="While-playing"></a>
@@ -851,7 +864,7 @@ frame, and pause.
 </p>
 </dd>
 <dt><kbd class="key">left/right</kbd></dt>
-<dd><p>Seek backward/forward 10 seconds.
+<dd><p>Seek backward/forward by 10 seconds or a custom interval if -seek_interval is set.
 </p>
 </dd>
 <dt><kbd class="key">down/up</kbd></dt>
@@ -859,9 +872,40 @@ frame, and pause.
 </p>
 </dd>
 <dt><kbd class="key">page down/page up</kbd></dt>
-<dd><p>Seek to the previous/next chapter.
-or if there are no chapters
-Seek backward/forward 10 minutes.
+<dd><p>Seek to previous/next chapter or backward/forward 10 minutes if no chapters.
+The chapter list is shown briefly, marking the chapter being played at its
+left edge. It needs libass and the SDL renderer, so it is unavailable
+in builds without libass and with the Vulkan renderer.
+</p>
+</dd>
+<dt><kbd class="key">l</kbd></dt>
+<dd><p>Keep the chapter list on screen. While it is kept, typing filters the list by
+artist and title, down/up move its selection and escape closes it.
+</p>
+</dd>
+<dt><kbd class="key">o</kbd></dt>
+<dd><p>Show the files in the directory of the input. Enter or a click plays the
+selected file or opens the selected directory, escape closes the list. Typing
+filters the list by name.
+</p>
+</dd>
+<dt><kbd class="key">enter</kbd></dt>
+<dd><p>Seek to the chapter selected in the chapter list while it is shown.
+</p>
+</dd>
+<dt><kbd class="key">mouse wheel</kbd></dt>
+<dd><p>Move the chapter list selection while it is shown.
+</p>
+</dd>
+<dt><kbd class="key">mouse over the (i) symbol</kbd></dt>
+<dd><p>Show the metadata of that chapter list entry.
+</p>
+</dd>
+<dt><kbd class="key">left mouse click</kbd></dt>
+<dd><p>Seek to the clicked chapter list entry, or sort the list by the clicked column
+button. Clicking the same button again flips the order, and ties are resolved
+by the columns clicked before. The shuffle button orders the list by a seed
+that its left half lowers and its right half raises.
 </p>
 </dd>
 <dt><kbd class="key">right mouse click</kbd></dt>

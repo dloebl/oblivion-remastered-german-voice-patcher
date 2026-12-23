@@ -16,8 +16,16 @@ EXPORTS
     av_aes_ctr_set_random_iv
     av_aes_init
     av_aes_size
+    av_alpha_mode_from_name
+    av_alpha_mode_name
     av_ambient_viewing_environment_alloc
     av_ambient_viewing_environment_create_side_data
+    av_amf_attach_hdr_metadata
+    av_amf_display_mastering_meta_to_hdrmeta
+    av_amf_extract_hdr_metadata
+    av_amf_get_color_profile
+    av_amf_get_memory_type
+    av_amf_light_metadata_to_hdrmeta
     av_amf_to_av_format
     av_append_path_component
     av_asprintf
@@ -134,6 +142,7 @@ EXPORTS
     av_crc
     av_crc_get_table
     av_crc_init
+    av_csp_approximate_eotf_gamma
     av_csp_approximate_trc_gamma
     av_csp_itu_eotf
     av_csp_itu_eotf_inv
@@ -170,10 +179,15 @@ EXPORTS
     av_dovi_find_level
     av_dovi_metadata_alloc
     av_downmix_info_update_side_data
+    av_downmix_matrix_alloc
     av_dynamic_hdr_plus_alloc
     av_dynamic_hdr_plus_create_side_data
     av_dynamic_hdr_plus_from_t35
     av_dynamic_hdr_plus_to_t35
+    av_dynamic_hdr_smpte2094_app5_alloc
+    av_dynamic_hdr_smpte2094_app5_create_side_data
+    av_dynamic_hdr_smpte2094_app5_from_t35
+    av_dynamic_hdr_smpte2094_app5_to_t35
     av_dynamic_hdr_vivid_alloc
     av_dynamic_hdr_vivid_create_side_data
     av_dynarray2_add
@@ -186,6 +200,7 @@ EXPORTS
     av_encryption_info_get_side_data
     av_encryption_init_info_add_side_data
     av_encryption_init_info_alloc
+    av_encryption_init_info_append_side_data
     av_encryption_init_info_free
     av_encryption_init_info_get_side_data
     av_escape
@@ -217,7 +232,9 @@ EXPORTS
     av_fifo_write
     av_fifo_write_from_cb
     av_file_map
+    av_file_map_shared
     av_file_unmap
+    av_file_unmap_shared
     av_film_grain_params_alloc
     av_film_grain_params_create_side_data
     av_film_grain_params_select
@@ -255,6 +272,12 @@ EXPORTS
     av_frame_unref
     av_free
     av_freep
+    av_gain_map_channels_identical
+    av_gain_map_params_alloc
+    av_gain_map_params_create_side_data
+    av_gain_map_params_from_iso21496
+    av_gain_map_params_to_iso21496
+    av_gain_map_params_validate
     av_gcd
     av_gcd_q
     av_get_alt_sample_fmt
@@ -312,6 +335,7 @@ EXPORTS
     av_hwframe_ctx_create_derived
     av_hwframe_ctx_init
     av_hwframe_get_buffer
+    av_hwframe_get_transfer_buffer
     av_hwframe_map
     av_hwframe_transfer_data
     av_hwframe_transfer_get_formats
@@ -347,7 +371,6 @@ EXPORTS
     av_image_get_buffer_size
     av_image_get_linesize
     av_int2i
-    av_int_list_length_for_size
     av_lfg_init
     av_lfg_init_from_data
     av_log
@@ -421,7 +444,6 @@ EXPORTS
     av_opt_is_set_to_default
     av_opt_is_set_to_default_by_name
     av_opt_next
-    av_opt_ptr
     av_opt_query_ranges
     av_opt_query_ranges_default
     av_opt_serialize
@@ -458,6 +480,8 @@ EXPORTS
     av_pixelutils_get_sad_fn
     av_q2intfloat
     av_random_bytes
+    av_raw_color_params_alloc
+    av_raw_color_params_create_side_data
     av_rc4_alloc
     av_rc4_crypt
     av_rc4_init
@@ -540,6 +564,7 @@ EXPORTS
     av_strtok
     av_sub_i
     av_sub_q
+    av_tdrdi_alloc
     av_tea_alloc
     av_tea_crypt
     av_tea_init
@@ -592,6 +617,8 @@ EXPORTS
     av_video_hint_alloc
     av_video_hint_create_side_data
     av_vk_frame_alloc
+    av_vk_get_optional_device_extensions
+    av_vk_get_optional_instance_extensions
     av_vkfmt_from_pixfmt
     av_vlog
     av_write_image_line
@@ -602,7 +629,7 @@ EXPORTS
     av_xtea_le_crypt
     av_xtea_le_init
     avpriv_alloc_fixed_dsp
-    avpriv_cga_font
+    avpriv_cga_font_get
     avpriv_float_dsp_alloc
     avpriv_fopen_utf8
     avpriv_init_lls
@@ -611,11 +638,13 @@ EXPORTS
     avpriv_request_sample
     avpriv_set_systematic_pal2
     avpriv_slicethread_create
+    avpriv_slicethread_create2
     avpriv_slicethread_execute
+    avpriv_slicethread_execute2
     avpriv_slicethread_free
     avpriv_solve_lls
     avpriv_tempfile
-    avpriv_vga16_font
+    avpriv_vga16_font_get
     avutil_configuration
     avutil_license
     avutil_version

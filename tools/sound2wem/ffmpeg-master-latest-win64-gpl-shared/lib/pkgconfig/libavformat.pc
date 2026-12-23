@@ -5,9 +5,9 @@ includedir=${prefix}/include
 
 Name: libavformat
 Description: FFmpeg container format library
-Version: 62.0.100
+Version: 63.24.100
 Requires: 
-Requires.private: libavcodec >= 62.0.101, libswresample >= 6.0.100, libavutil >= 60.2.100
+Requires.private: libavcodec >= 63.36.101, libswresample >= 7.7.100, libavutil >= 61.22.101
 Conflicts:
 Libs: -L${libdir}  -lavformat 
 Cflags: -I${includedir}

@@ -1,6 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
 <html>
-<!-- Created by , GNU Texinfo 7.1 -->
+<!-- Created by GNU Texinfo 7.2, https://www.gnu.org/software/texinfo/ -->
   <head>
     <meta charset="utf-8">
     <title>
@@ -19,7 +19,7 @@
 
 <a name="SEC_Top"></a>
 
-<div class="element-contents" id="SEC_Contents">
+<div class="region-contents" id="SEC_Contents">
 <h2 class="contents-heading">Table of Contents</h2>
 
 <div class="contents">
@@ -30,15 +30,15 @@
   <li><a id="toc-Detailed-description" href="#Detailed-description">3 Detailed description</a>
   <ul class="toc-numbered-mark">
     <li><a id="toc-Streamcopy" href="#Streamcopy">3.1 Streamcopy</a></li>
-    <li><a id="toc-Trancoding" href="#Trancoding">3.2 Trancoding</a></li>
+    <li><a id="toc-Transcoding" href="#Transcoding">3.2 Transcoding</a></li>
     <li><a id="toc-Filtering" href="#Filtering">3.3 Filtering</a>
     <ul class="toc-numbered-mark">
       <li><a id="toc-Simple-filtergraphs" href="#Simple-filtergraphs">3.3.1 Simple filtergraphs</a></li>
       <li><a id="toc-Complex-filtergraphs" href="#Complex-filtergraphs">3.3.2 Complex filtergraphs</a></li>
     </ul></li>
-    <li><a id="toc-Loopback-decoders-1" href="#Loopback-decoders-1">3.4 Loopback decoders</a></li>
+    <li><a id="toc-Loopback-decoders" href="#Loopback-decoders-1">3.4 Loopback decoders</a></li>
   </ul></li>
-  <li><a id="toc-Stream-selection-1" href="#Stream-selection-1">4 Stream selection</a>
+  <li><a id="toc-Stream-selection" href="#Stream-selection-1">4 Stream selection</a>
   <ul class="toc-numbered-mark">
     <li><a id="toc-Description-1" href="#Description-1">4.1 Description</a>
     <ul class="toc-numbered-mark">
@@ -51,7 +51,7 @@
   </ul></li>
   <li><a id="toc-Options" href="#Options">5 Options</a>
   <ul class="toc-numbered-mark">
-    <li><a id="toc-Stream-specifiers-1" href="#Stream-specifiers-1">5.1 Stream specifiers</a></li>
+    <li><a id="toc-Stream-specifiers" href="#Stream-specifiers-1">5.1 Stream specifiers</a></li>
     <li><a id="toc-Generic-options" href="#Generic-options">5.2 Generic options</a></li>
     <li><a id="toc-AVOptions" href="#AVOptions">5.3 AVOptions</a></li>
     <li><a id="toc-Main-options" href="#Main-options">5.4 Main options</a></li>
@@ -412,8 +412,8 @@ which they are placed.
 <p>These  examples can of course be further generalized into arbitrary remappings
 of any number of inputs into any number of outputs.
 </p>
-<a name="Trancoding"></a>
-<h3 class="section">3.2 Trancoding<span class="pull-right"><a class="anchor hidden-xs" href="#Trancoding" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Trancoding" aria-hidden="true">TOC</a></span></h3>
+<a name="Transcoding"></a>
+<h3 class="section">3.2 Transcoding<span class="pull-right"><a class="anchor hidden-xs" href="#Transcoding" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Transcoding" aria-hidden="true">TOC</a></span></h3>
 <p><em class="emph">Transcoding</em> is the process of decoding a stream and then encoding it
 again. Since encoding tends to be computationally expensive and in most cases
 degrades the stream quality (i.e. it is <em class="emph">lossy</em>), you should only transcode
@@ -478,7 +478,7 @@ that simple filtergraphs are tied to their output stream, so e.g. if you have
 multiple audio streams, <samp class="option">-af</samp> will create a separate filtergraph for each
 one.
 </p>
-<p>Taking the trancoding example from above, adding filtering (and omitting audio,
+<p>Taking the transcoding example from above, adding filtering (and omitting audio,
 for clarity) makes it look like this:
 </p><pre class="verbatim">┌──────────┬───────────────┐
 │ demuxer  │               │          ┌─────────┐
@@ -520,12 +520,15 @@ has two video inputs and one video output, containing one video overlaid on top
 of the other. Its audio counterpart is the <code class="code">amix</code> filter.
 </p>
 <a class="anchor" id="Loopback-decoders"></a><a name="Loopback-decoders-1"></a>
-<h3 class="section">3.4 Loopback decoders<span class="pull-right"><a class="anchor hidden-xs" href="#Loopback-decoders-1" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Loopback-decoders-1" aria-hidden="true">TOC</a></span></h3>
+<h3 class="section">3.4 Loopback decoders<span class="pull-right"><a class="anchor hidden-xs" href="#Loopback-decoders" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Loopback-decoders" aria-hidden="true">TOC</a></span></h3>
 <p>While decoders are normally associated with demuxer streams, it is also possible
 to create &quot;loopback&quot; decoders that decode the output from some encoder and allow
 it to be fed back to complex filtergraphs. This is done with the <code class="code">-dec</code>
-directive, which takes as a parameter the index of the output stream that should
-be decoded. Every such directive creates a new loopback decoder, indexed with
+directive, which takes as a parameter <var class="var">output_file_index</var>:<var class="var">stream_index</var>
+to select the output stream that should be decoded. Both indices are zero-based
+integers: the first identifies the output file and the second identifies the
+stream within that file. Stream specifiers such as <code class="code">v:0</code> are not supported.
+Every such directive creates a new loopback decoder, indexed with
 successive integers starting at zero. These indices should then be used to refer
 to loopback decoders in complex filtergraph link labels, as described in the
 documentation for <samp class="option">-filter_complex</samp>.
@@ -588,7 +591,7 @@ documentation for <samp class="option">-filter_complex</samp>.
 
 
 <a class="anchor" id="Stream-selection"></a><a name="Stream-selection-1"></a>
-<h2 class="chapter">4 Stream selection<span class="pull-right"><a class="anchor hidden-xs" href="#Stream-selection-1" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Stream-selection-1" aria-hidden="true">TOC</a></span></h2>
+<h2 class="chapter">4 Stream selection<span class="pull-right"><a class="anchor hidden-xs" href="#Stream-selection" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Stream-selection" aria-hidden="true">TOC</a></span></h2>
 
 <p><code class="command">ffmpeg</code> provides the <code class="code">-map</code> option for manual control of stream selection in each
 output file. Users can skip <code class="code">-map</code> and let ffmpeg perform automatic stream selection as
@@ -823,7 +826,7 @@ immediately before the option name (after the leading dash). E.g.
 <p>will load a filtergraph description from the file named <samp class="file">filter.script</samp>.
 </p>
 <a class="anchor" id="Stream-specifiers"></a><a name="Stream-specifiers-1"></a>
-<h3 class="section">5.1 Stream specifiers<span class="pull-right"><a class="anchor hidden-xs" href="#Stream-specifiers-1" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Stream-specifiers-1" aria-hidden="true">TOC</a></span></h3>
+<h3 class="section">5.1 Stream specifiers<span class="pull-right"><a class="anchor hidden-xs" href="#Stream-specifiers" aria-hidden="true">#</a> <a class="anchor hidden-xs"href="#toc-Stream-specifiers" aria-hidden="true">TOC</a></span></h3>
 <p>Some options are applied per-stream, e.g. bitrate or codec. Stream specifiers
 are used to precisely specify which stream(s) a given option belongs to.
 </p>
@@ -908,7 +911,7 @@ input files.
 <p>These options are shared amongst the ff* tools.
 </p>
 <dl class="table">
-<dt><samp class="option">-L</samp></dt>
+<dt><samp class="option">-L, -license</samp></dt>
 <dd><p>Show license.
 </p>
 </dd>
@@ -1370,7 +1373,7 @@ data read from the input file.
 output after its duration reaches <var class="var">duration</var>.
 </p>
 <p><var class="var">duration</var> must be a time duration specification,
-see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
+see <a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
 </p>
 <p>-to and -t are mutually exclusive and -t has priority.
 </p>
@@ -1378,7 +1381,7 @@ see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#time-duration-syntax">
 <dt><samp class="option">-to <var class="var">position</var> (<em class="emph">input/output</em>)</samp></dt>
 <dd><p>Stop writing the output or reading the input at <var class="var">position</var>.
 <var class="var">position</var> must be a time duration specification,
-see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
+see <a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
 </p>
 <p>-to and -t are mutually exclusive and -t has priority.
 </p>
@@ -1402,7 +1405,7 @@ will be preserved.
 input until the timestamps reach <var class="var">position</var>.
 </p>
 <p><var class="var">position</var> must be a time duration specification,
-see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
+see <a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
 </p>
 </dd>
 <dt><samp class="option">-sseof <var class="var">position</var> (<em class="emph">input</em>)</samp></dt>
@@ -1431,7 +1434,7 @@ reference may not itself be synced to any other input.
 <dd><p>Set the input time offset.
 </p>
 <p><var class="var">offset</var> must be a time duration specification,
-see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
+see <a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#time-duration-syntax">the Time duration section in the ffmpeg-utils(1) manual</a>.
 </p>
 <p>The offset is added to the timestamps of the input files. Specifying
 a positive offset means that the corresponding streams are delayed by
@@ -1446,7 +1449,7 @@ the time duration specified in <var class="var">offset</var>.
 <dd><p>Set the recording timestamp in the container.
 </p>
 <p><var class="var">date</var> must be a date specification,
-see <a data-manual="ffmpeg-utils" href="ffmpeg-utils.html#date-syntax">the Date section in the ffmpeg-utils(1) manual</a>.
+see <a data-manual="ffmpeg-utils" href="./ffmpeg-utils.html#date-syntax">the Date section in the ffmpeg-utils(1) manual</a>.
 </p>
 </dd>
 <dt><samp class="option">-metadata[:metadata_specifier] <var class="var">key</var>=<var class="var">value</var> (<em class="emph">output,per-metadata</em>)</samp></dt>
@@ -1469,6 +1472,47 @@ also possible to delete metadata by using an empty value.
 <pre class="example-preformatted">ffmpeg -i INPUT -metadata:s:a:0 language=eng OUTPUT
 </pre></div>
 
+</dd>
+<dt><samp class="option">-keep_metadata[:<var class="var">metadata_specifier</var>] <var class="var">key</var> (<em class="emph">output,per-metadata</em>)</samp></dt>
+<dd><p>When re-encoding a stream, certain metadata keys that are likely to become stale
+(such as <code class="code">iTunSMPB</code> or <code class="code">encoded_by</code>) are automatically discarded.
+This option prevents a specific key from being discarded, preserving its original
+value from the input.
+</p>
+<p>Without a specifier, the key is preserved in all metadata contexts (format and
+streams). Use <code class="code">g</code> to restrict to format (global) metadata, or <code class="code">s</code> with
+an optional stream specifier to restrict to matching streams only.
+</p>
+<p>For example, to keep <code class="code">iTunSMPB</code> in format metadata only when re-encoding:
+</p><div class="example">
+<pre class="example-preformatted">ffmpeg -i in.mp3 -keep_metadata:g iTunSMPB out.mp3
+</pre></div>
+
+<p>To keep <code class="code">NUMBER_OF_BYTES</code> only for the video stream:
+</p><div class="example">
+<pre class="example-preformatted">ffmpeg -i in.mkv -keep_metadata:s:v NUMBER_OF_BYTES out.mkv
+</pre></div>
+
+<p>Some keys are stored in the metadata with a suffix (e.g.
+<code class="code">NUMBER_OF_BYTES-eng</code>). Specifying the unsuffixed family name (e.g.
+<code class="code">NUMBER_OF_BYTES</code>) keeps all variants. To keep only a specific one,
+specify the full key explicitly:
+</p><div class="example">
+<pre class="example-preformatted">ffmpeg -i in.mkv -keep_metadata:s:v NUMBER_OF_BYTES-eng out.mkv
+</pre></div>
+
+<p>Some (such as <code class="code">major_brand</code>, <code class="code">minor_version</code>, and
+<code class="code">compatible_brands</code>) are always removed regardless of re-encoding, because
+they describe the source container and are meaningless in the output.
+<code class="code">-keep_metadata</code> applies to those keys even when stream-copying.
+</p>
+<p>Re-encoding-only keys (such as encoder tags and Matroska stream statistics) are
+removed from a stream&rsquo;s metadata only when that stream is being re-encoded, and
+from format metadata only when at least one audio or video stream is re-encoded.
+</p>
+<p>Only format and stream metadata are filtered. Chapter and program metadata
+are never modified by this mechanism.
+</p>
 </dd>
 <dt><samp class="option">-disposition[:stream_specifier] <var class="var">value</var> (<em class="emph">output,per-stream</em>)</samp></dt>
 <dd><p>Sets the disposition flags for a stream.
@@ -1608,7 +1652,7 @@ can be defined, and at least one must be set.
 </p>
 <dl class="table">
 <dt><samp class="option">recon_gain</samp></dt>
-<dd><p>Wether to signal if recon_gain is present as metadata in parameter blocks within frames
+<dd><p>Whether to signal if recon_gain is present as metadata in parameter blocks within frames
 </p></dd>
 </dl>
 
@@ -1777,6 +1821,22 @@ all sub-mix element&rsquo;s <var class="var">annotations</var>s
 </dl>
 
 </dd>
+<dt><samp class="option">gain_map</samp></dt>
+<dd><p>Groups together a base <var class="var">stream</var> with a gain map, which together form a
+pair of renditions (e.g. HDR and SDR) as per ISO 21496-1.
+</p>
+<p>For this group <var class="var">type</var>, the following options are available
+</p>
+<dl class="table">
+<dt><samp class="option">el_index</samp></dt>
+<dd><p>Index of the gain map stream within the group. Defaults to 0.
+</p></dd>
+<dt><samp class="option">video_size</samp></dt>
+<dd><p>Size of the final image for presentation.
+</p></dd>
+</dl>
+
+</dd>
 </dl>
 
 <p>E.g. to create an scalable 5.1 IAMF file from several WAV input files
@@ -1800,6 +1860,14 @@ streams into an mp4 output
 -streamid 0:0 -streamid 1:1 -streamid 2:2 -streamid 3:3 output.mp4
 </pre></div>
 
+</dd>
+<dt><samp class="option">-reinit_opts[:<var class="var">stream_specifier</var>] pts=<var class="var">pts</var>|<var class="var">key</var>=<var class="var">value</var>[:force_reinit=1][:<var class="var">key</var>=<var class="var">value</var>,pts=<var class="var">pts</var>...] (<em class="emph">output,per-stream</em>)</samp></dt>
+<dd>
+<p>Creates a &quot;,&quot; separated group of options to reconfigure an encoder at the
+specified output <var class="var">pts</var> in AV_TIME_BASE units.
+The pseudo-option <var class="var">force_reinit</var> ensures the encoder is fully reinitialized
+instead of simply reconfigured.
+</p>
 </dd>
 <dt><samp class="option">-target <var class="var">type</var> (<em class="emph">output</em>)</samp></dt>
 <dd><p>Specify target file type (<code class="code">vcd</code>, <code class="code">svcd</code>, <code class="code">dvd</code>, <code class="code">dv</code>,
@@ -1937,8 +2005,13 @@ option.
 <dt><samp class="option">-q[:<var class="var">stream_specifier</var>] <var class="var">q</var> (<em class="emph">output,per-stream</em>)</samp></dt>
 <dt><samp class="option">-qscale[:<var class="var">stream_specifier</var>] <var class="var">q</var> (<em class="emph">output,per-stream</em>)</samp></dt>
 <dd><p>Use fixed quality scale (VBR). The meaning of <var class="var">q</var>/<var class="var">qscale</var> is
-codec-dependent.
-If <var class="var">qscale</var> is used without a <var class="var">stream_specifier</var> then it applies only
+codec-dependent. With MPEG-2 nonlinear quantization, <samp class="option">-q:v</samp> selects
+the nearest quantizer step to the requested linear-equivalent quality.
+Set <samp class="option">qmax</samp> to 28 or less to enable nonlinear quantization.
+<samp class="option">qmin</samp> and <samp class="option">qmax</samp> bound the initial code; VBV retries can use
+codes up to 31.
+</p>
+<p>If <var class="var">qscale</var> is used without a <var class="var">stream_specifier</var> then it applies only
 to the video stream, this is to maintain compatibility with previous behavior
 and as specifying the same codec specific value to 2 different codecs that is
 audio and video generally is not what is intended when no stream_specifier is
@@ -1984,6 +2057,21 @@ will produce a thread pool with this many threads available for parallel process
 The default is the number of available CPUs.
 </p>
 </dd>
+<dt><samp class="option">-filter_buffered_frames[:<var class="var">media_type</var>] <var class="var">nb_frames</var> (<em class="emph">global</em>)</samp></dt>
+<dd><p>Defines the maximum number of buffered frames allowed in a filtergraph. Under
+normal circumstances, a filtergraph should not buffer more than a few frames,
+especially if frames are being fed to it and read from it in a balanced way
+(which is the intended behavior in ffmpeg). That said, this option allows you
+to limit the total number of frames buffered across all links in a filtergraph.
+If more frames are generated, filtering is aborted and an error is returned.
+The default value is 0, which means no limit.
+</p>
+<p>The optional suffix <var class="var">media_type</var> may be used to set a different limit
+for audio and video frames, using the suffixes <code class="code">a</code> and <code class="code">v</code>,
+respectively. If the suffix is omitted, the limit applies to both audio and
+video frames, separately.
+</p>
+</dd>
 <dt><samp class="option">-pre[:<var class="var">stream_specifier</var>] <var class="var">preset_name</var> (<em class="emph">output,per-stream</em>)</samp></dt>
 <dd><p>Specify the preset for matching stream(s).
 </p>
@@ -1995,6 +2083,19 @@ It is on by default, to explicitly disable it you need to specify <code class="c
 </dd>
 <dt><samp class="option">-stats_period <var class="var">time</var> (<em class="emph">global</em>)</samp></dt>
 <dd><p>Set period at which encoding progress/statistics are updated. Default is 0.5 seconds.
+</p>
+</dd>
+<dt><samp class="option">-print_graphs (<em class="emph">global</em>)</samp></dt>
+<dd><p>Prints execution graph details to stderr in the format set via -print_graphs_format.
+</p>
+</dd>
+<dt><samp class="option">-print_graphs_file <var class="var">filename</var> (<em class="emph">global</em>)</samp></dt>
+<dd><p>Writes execution graph details to the specified file in the format set via -print_graphs_format.
+</p>
+</dd>
+<dt><samp class="option">-print_graphs_format <var class="var">format</var> (<em class="emph">global</em>)</samp></dt>
+<dd><p>Sets the output format (available formats are: default, compact, csv, flat, ini, json, xml, mermaid, mermaidhtml)
+The default format is json.
 </p>
 </dd>
 <dt><samp class="option">-progress <var class="var">url</var> (<em class="emph">global</em>)</samp></dt>
@@ -2139,6 +2240,49 @@ stored at container level, but not the aspect ratio stored in encoded
 frames, if it exists.
 </p>
 </dd>
+<dt><samp class="option">-stereo3d[:<var class="var">stream_specifier</var>] <var class="var">layout</var> (<em class="emph">output,per-stream</em>)</samp></dt>
+<dd><p>Set stereoscopic 3D layout metadata on the output stream. This does
+<em class="emph">not</em> rearrange pixels; use <samp class="option">-vf stereo3d</samp> for that.
+</p>
+<p>The metadata is stored as <code class="code">AV_PKT_DATA_STEREO3D</code> side data on the
+output stream. Muxers that already consume that side data will write the
+corresponding container boxes or elements, including:
+</p>
+<ul class="itemize mark-bullet">
+<li>MP4 Google spatial-media <code class="code">st3d</code> (requires <samp class="option">-strict unofficial</samp>)
+</li><li>QuickTime MOV Apple <code class="code">vexu</code> eyes (no <code class="code">st3d</code>)
+</li><li>Matroska <code class="code">StereoMode</code>; <samp class="option">-stereo3d</samp> overrides the
+<code class="code">stereo_mode</code> metadata tag, including a value inherited from the
+input
+</li></ul>
+
+<p><var class="var">layout</var> is case-insensitive. The following values are accepted:
+</p>
+<dl class="table">
+<dt>&lsquo;<samp class="samp">2d</samp>&rsquo;</dt>
+<dt>&lsquo;<samp class="samp">mono</samp>&rsquo;</dt>
+<dd><p>Monoscopic video.
+</p></dd>
+<dt>&lsquo;<samp class="samp">sbs</samp>&rsquo;</dt>
+<dt>&lsquo;<samp class="samp">sbsl</samp>&rsquo;</dt>
+<dt>&lsquo;<samp class="samp">side by side</samp>&rsquo;</dt>
+<dd><p>Side-by-side, left eye on the left.
+</p></dd>
+<dt>&lsquo;<samp class="samp">tb</samp>&rsquo;</dt>
+<dt>&lsquo;<samp class="samp">tbl</samp>&rsquo;</dt>
+<dt>&lsquo;<samp class="samp">top and bottom</samp>&rsquo;</dt>
+<dd><p>Top-and-bottom, left eye on top.
+</p></dd>
+</dl>
+
+<p>Inverted layouts such as &lsquo;<samp class="samp">sbsr</samp>&rsquo; are not supported. An empty stream
+specifier applies to video streams only and is ignored for audio and
+other types. An explicit specifier on a non-video stream (for example
+<samp class="option">-stereo3d:a</samp>) is an error.
+</p>
+<p>Recommended form: <samp class="option">-stereo3d:v sbsl</samp>.
+</p>
+</dd>
 <dt><samp class="option">-display_rotation[:<var class="var">stream_specifier</var>] <var class="var">rotation</var> (<em class="emph">input,per-stream</em>)</samp></dt>
 <dd><p>Set video rotation metadata.
 </p>
@@ -2166,6 +2310,29 @@ given, they are applied after the rotation specified by this option.
 <dd><p>Set whether on display the image should be vertically flipped.
 </p>
 <p>See the <code class="code">-display_rotation</code> option for more details.
+</p>
+</dd>
+<dt><samp class="option">-mastering_display[:<var class="var">stream_specifier</var>] <var class="var">G(%u,%u)B(%u,%u)R(%u,%u)WP(%u,%u)L(%u,%u)</var> (<em class="emph">input,per-stream</em>)</samp></dt>
+<dd><p>Set video mastering display metadata.
+</p>
+<p><var class="var">G(%u,%u)B(%u,%u)R(%u,%u)WP(%u,%u)L(%u,%u)</var> is a string specifying
+X,Y display primaries for GBR channels and white point (WP) in units of
+0.00002, and max-min luminance (L) values in units of 0.0001 candela per
+meter square. The values are unsigned integers representing the numerator
+of a rational with an implicit denominator of 50000 for GBR and (WP), and
+implicit denominator 10000 for (L).
+</p>
+<p>This option overrides the mastering display metadata stored in the file,
+if any.
+</p>
+</dd>
+<dt><samp class="option">-content_light[:<var class="var">stream_specifier</var>] <var class="var">%u,%u</var> (<em class="emph">input,per-stream</em>)</samp></dt>
+<dd><p>Set video content light metadata.
+</p>
+<p><var class="var">%u,%u</var> is a string specifying max content light level and maximum picture
+average light level.
+</p>
+<p>This option overrides the content light metadata stored in the file, if any.
 </p>
 </dd>
 <dt><samp class="option">-vn (<em class="emph">input/output</em>)</samp></dt>
@@ -2246,7 +2413,7 @@ as the input (or graph output) and automatic conversions are disabled.
 automatically inserted <code class="code">scale</code> filters and those within simple
 filtergraphs, if not overridden within the filtergraph definition.
 </p>
-<p>See the <a data-manual="ffmpeg-scaler" href="ffmpeg-scaler.html#scaler_005foptions">ffmpeg-scaler manual</a> for a list
+<p>See the <a data-manual="ffmpeg-scaler" href="./ffmpeg-scaler.html#scaler_005foptions">ffmpeg-scaler manual</a> for a list
 of scaler options.
 </p>
 </dd>
@@ -2279,6 +2446,7 @@ factor if negative.
 <dt><samp class="option">-force_key_frames[:<var class="var">stream_specifier</var>] <var class="var">time</var>[,<var class="var">time</var>...] (<em class="emph">output,per-stream</em>)</samp></dt>
 <dt><samp class="option">-force_key_frames[:<var class="var">stream_specifier</var>] expr:<var class="var">expr</var> (<em class="emph">output,per-stream</em>)</samp></dt>
 <dt><samp class="option">-force_key_frames[:<var class="var">stream_specifier</var>] source (<em class="emph">output,per-stream</em>)</samp></dt>
+<dt><samp class="option">-force_key_frames[:<var class="var">stream_specifier</var>] scd_metadata (<em class="emph">output,per-stream</em>)</samp></dt>
 <dd>
 <p><var class="var">force_key_frames</var> can take arguments of the following form:
 </p>
@@ -2347,6 +2515,15 @@ starting from second 13:
 the current frame being encoded is marked as a key frame in its source.
 In cases where this particular source frame has to be dropped,
 enforce the next available frame to become a key frame instead.
+</p>
+</dd>
+<dt><samp class="option">scd_metadata</samp></dt>
+<dd><p>If the argument is <code class="code">scd_metadata</code>, ffmpeg will force a key frame if
+the current frame contains a metadata entry with the key <code class="code">lavfi.scd.time</code>.
+The metadata can be added by filters like <code class="code">scdet</code> and <code class="code">scdet_vulkan</code>.
+Avoid inserting filters that duplicate frames after <code class="code">scdet</code>, as this can
+cause duplicate metadata for multiple frames and repeated insertion of key
+frames.
 </p>
 </dd>
 </dl>
@@ -2711,6 +2888,15 @@ It can either refer to an existing device created with <samp class="option">-ini
 by name, or it can create a new device as if
 &lsquo;<samp class="samp">-init_hw_device</samp>&rsquo; <var class="var">type</var>:<var class="var">hwaccel_device</var>
 were called immediately before.
+</p>
+</dd>
+<dt><samp class="option">-hwaccel_output_format[:<var class="var">stream_specifier</var>] <var class="var">format</var> (<em class="emph">input,per-stream</em>)</samp></dt>
+<dd><p>Request a pixel format for frames produced by hardware-accelerated decoding.
+Specify this option before the corresponding <samp class="option">-i</samp>. For example,
+<code class="code">-hwaccel cuda -hwaccel_output_format cuda -i input.mp4</code> keeps the
+decoded frames on the CUDA device for filters or encoders that accept CUDA
+frames. Specifying a software pixel format requests a download to system
+memory in that format. The device must support the requested transfer format.
 </p>
 </dd>
 <dt><samp class="option">-hwaccels</samp></dt>
@@ -3087,28 +3273,22 @@ specified readrate, then this rate takes effect till the input catches up with t
 specified readrate. Must not be lower than the primary readrate.
 </p>
 </dd>
-<dt><samp class="option">-vsync <var class="var">parameter</var> (<em class="emph">global</em>)</samp></dt>
 <dt><samp class="option">-fps_mode[:<var class="var">stream_specifier</var>] <var class="var">parameter</var> (<em class="emph">output,per-stream</em>)</samp></dt>
-<dd><p>Set video sync method / framerate mode. vsync is applied to all output video streams
-but can be overridden for a stream by setting fps_mode. vsync is deprecated and will be
-removed in the future.
-</p>
-<p>For compatibility reasons some of the values for vsync can be specified as numbers (shown
-in parentheses in the following table).
+<dd><p>Set video sync method / framerate mode.
 </p>
 <dl class="table">
-<dt><samp class="option">passthrough (0)</samp></dt>
+<dt><samp class="option">passthrough</samp></dt>
 <dd><p>Each frame is passed with its timestamp from the demuxer to the muxer.
 </p></dd>
-<dt><samp class="option">cfr (1)</samp></dt>
+<dt><samp class="option">cfr</samp></dt>
 <dd><p>Frames will be duplicated and dropped to achieve exactly the requested
 constant frame rate.
 </p></dd>
-<dt><samp class="option">vfr (2)</samp></dt>
+<dt><samp class="option">vfr</samp></dt>
 <dd><p>Frames are passed through with their timestamp or dropped so as to
 prevent 2 frames from having the same timestamp.
 </p></dd>
-<dt><samp class="option">auto (-1)</samp></dt>
+<dt><samp class="option">auto</samp></dt>
 <dd><p>Chooses between cfr and vfr depending on muxer capabilities. This is the
 default method.
 </p></dd>
@@ -3142,7 +3322,7 @@ Argument is a string of filter parameters composed the same as with the <code cl
 to sanitize them. In particular, do not remove the initial start time
 offset value.
 </p>
-<p>Note that, depending on the <samp class="option">vsync</samp> option or on specific muxer
+<p>Note that, depending on the <samp class="option">fps_mode</samp> option or on specific muxer
 processing (e.g. in case the format option <samp class="option">avoid_negative_ts</samp>
 is enabled) the output timestamps may mismatch with the input
 timestamps even when this option is selected.
@@ -3322,6 +3502,9 @@ on input or output - that would change if transcoding was happening.
 </dd>
 <dt><samp class="option">-tag[:<var class="var">stream_specifier</var>] <var class="var">codec_tag</var> (<em class="emph">input/output,per-stream</em>)</samp></dt>
 <dd><p>Force a tag/fourcc for matching streams.
+DASH can use the segment muxer&rsquo;s default tag even when an output tag is
+forced, including in strict mode. For example, in normal mode DASH can
+write <code class="code">.mp3</code> for MP3 even with <code class="code">-tag:a mp4a</code>.
 </p>
 </dd>
 <dt><samp class="option">-timecode <var class="var">hh</var>:<var class="var">mm</var>:<var class="var">ss</var>SEP<var class="var">ff</var></samp></dt>
@@ -3472,14 +3655,8 @@ offset by the start time of the file. This matters only for files which do
 not start from timestamp 0, such as transport streams.
 </p>
 </dd>
-<dt><samp class="option">-thread_queue_size <var class="var">size</var> (<em class="emph">input/output</em>)</samp></dt>
-<dd><p>For input, this option sets the maximum number of queued packets when reading
-from the file or device. With low latency / high rate live streams, packets may
-be discarded if they are not read in a timely manner; setting this value can
-force ffmpeg to use a separate input thread and read packets as soon as they
-arrive. By default ffmpeg only does this if multiple inputs are specified.
-</p>
-<p>For output, this option specified the maximum number of packets that may be
+<dt><samp class="option">-thread_queue_size <var class="var">size</var> (<em class="emph">output</em>)</samp></dt>
+<dd><p>This option specifies the maximum number of packets per stream that may be
 queued to each muxing thread.
 </p>
 </dd>

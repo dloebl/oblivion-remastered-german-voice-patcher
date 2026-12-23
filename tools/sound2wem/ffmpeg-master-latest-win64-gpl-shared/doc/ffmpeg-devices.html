@@ -1,6 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
 <html>
-<!-- Created by , GNU Texinfo 7.1 -->
+<!-- Created by GNU Texinfo 7.2, https://www.gnu.org/software/texinfo/ -->
   <head>
     <meta charset="utf-8">
     <title>
@@ -19,7 +19,7 @@
 
 <a name="SEC_Top"></a>
 
-<div class="element-contents" id="SEC_Contents">
+<div class="region-contents" id="SEC_Contents">
 <h2 class="contents-heading">Table of Contents</h2>
 
 <div class="contents">
@@ -251,8 +251,10 @@ card id 0, you may run the command:
 <dd><p>Set the sample rate in Hz. Default is 48000.
 </p>
 </dd>
-<dt><samp class="option">channels</samp></dt>
-<dd><p>Set the number of channels. Default is 2.
+<dt><samp class="option">ch_layout</samp></dt>
+<dd><p>Set the channel layout. When unset, the layout defaults to stereo, or to the
+minimum channel count supported by the device, and is filled in from the ALSA
+channel map on a best-effort basis.
 </p>
 </dd>
 </dl>
@@ -349,8 +351,8 @@ This is equivalent to specifying an empty device name or index.
 </p>
 <dl class="table">
 <dt><samp class="option">-list_devices &lt;TRUE|FALSE&gt;</samp></dt>
-<dd><p>If set to true, a list of all available input devices is given showing all
-device names and indices.
+<dd><p>If set to true, a list of all available input devices is given showing their
+index, name, unique ID, and USB serial number (when available).
 </p>
 </dd>
 <dt><samp class="option">-video_device_index &lt;INDEX&gt;</samp></dt>
@@ -359,6 +361,20 @@ device names and indices.
 </dd>
 <dt><samp class="option">-audio_device_index &lt;INDEX&gt;</samp></dt>
 <dd><p>Specify the audio device by its index. Overrides anything given in the input filename.
+</p>
+</dd>
+<dt><samp class="option">-video_device_id &lt;ID&gt;</samp></dt>
+<dd><p>Specify the video device by a prefixed identifier, as shown by
+<samp class="option">-list_devices</samp>: <code class="code">uid:&lt;UID&gt;</code> selects by AVFoundation unique ID,
+<code class="code">serial:&lt;SERIAL&gt;</code> by USB serial number. The unique ID of a UVC device
+may not be stable across reboots. Only UVC devices expose a serial number.
+Overrides anything given in the input filename.
+</p>
+</dd>
+<dt><samp class="option">-audio_device_id &lt;ID&gt;</samp></dt>
+<dd><p>Specify the audio device by a prefixed identifier. See
+<samp class="option">-video_device_id</samp>; for audio, the serial is only available for
+class-compliant USB devices.
 </p>
 </dd>
 <dt><samp class="option">-pixel_format &lt;FORMAT&gt;</samp></dt>
@@ -432,8 +448,9 @@ Using this option may result in receiving the underlying data delivered to the A
 DeckLink devices.
 </p>
 <p>To enable this input device, you need the Blackmagic DeckLink SDK and you
-need to configure with the appropriate <code class="code">--extra-cflags</code>
-and <code class="code">--extra-ldflags</code>.
+need to configure with the appropriate <code class="code">--extra-cflags</code>,
+<code class="code">--extra-cxxflags</code> and <code class="code">--extra-ldflags</code>. The SDK include directory
+must be available to both the C and C++ compilers.
 On Windows, you need to run the IDL files through <code class="command">widl</code>.
 </p>
 <p>DeckLink is very picky about the formats it supports. Pixel format of the
@@ -957,7 +974,7 @@ Documentation/fb/framebuffer.txt included in the Linux source tree.
 </p>
 <p>This device allows you to capture a region of the display on Windows.
 </p>
-<p>Amongst options for the imput filenames are such elements as:
+<p>Amongst options for the input filenames are such elements as:
 </p><div class="example">
 <pre class="example-preformatted">desktop
 </pre></div>
@@ -2107,8 +2124,9 @@ CACA window, forcing its size to 80x25:
 DeckLink devices.
 </p>
 <p>To enable this output device, you need the Blackmagic DeckLink SDK and you
-need to configure with the appropriate <code class="code">--extra-cflags</code>
-and <code class="code">--extra-ldflags</code>.
+need to configure with the appropriate <code class="code">--extra-cflags</code>,
+<code class="code">--extra-cxxflags</code> and <code class="code">--extra-ldflags</code>. The SDK include directory
+must be available to both the C and C++ compilers.
 On Windows, you need to run the IDL files through <code class="command">widl</code>.
 </p>
 <p>DeckLink is very picky about the formats it supports. Pixel format is always

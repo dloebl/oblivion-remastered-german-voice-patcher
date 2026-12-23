@@ -5,9 +5,9 @@ includedir=${prefix}/include
 
 Name: libavcodec
 Description: FFmpeg codec library
-Version: 62.0.101
+Version: 63.36.101
 Requires: 
-Requires.private: libswresample >= 6.0.100, libavutil >= 60.2.100
+Requires.private: libswresample >= 7.7.100, libavutil >= 61.22.101
 Conflicts:
 Libs: -L${libdir}  -lavcodec 
 Cflags: -I${includedir}
