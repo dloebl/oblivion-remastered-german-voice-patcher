@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/dloebl/voxmeld/internal/kraken"
 )
 
 const (
@@ -625,9 +627,9 @@ func (r *Reader) ReadEntry(e Entry) ([]byte, error) {
 			if blockSize > 0 && uint64(blockSize) < want {
 				want = uint64(blockSize)
 			}
-			chunk, err := decompressOodle(comp, int(want))
+			chunk, err := kraken.Decompress(comp, int(want))
 			if err != nil {
-				return nil, fmt.Errorf("oodle decompress %s block %d: %w", e.Path, i, err)
+				return nil, fmt.Errorf("kraken decompress %s block %d: %w", e.Path, i, err)
 			}
 			out = append(out, chunk...)
 			remaining -= uint64(len(chunk))

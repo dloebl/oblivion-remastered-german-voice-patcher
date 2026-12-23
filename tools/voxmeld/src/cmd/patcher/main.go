@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -330,10 +329,9 @@ type encodeJob struct {
 }
 
 type resolvedBNK struct {
-	outPath  string // relative to ../../../OblivionRemastered
-	pakKey   string // key in gamePak.Entries (or diskPath if using repak fallback)
-	diskPath string // non-empty when reading extracted BNK from temp dir
-	isVideo  bool
+	outPath string // relative to ../../../OblivionRemastered
+	pakKey  string // key in gamePak.Entries
+	isVideo bool
 }
 
 type preparedBNK struct {
@@ -387,52 +385,15 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 	}
 	defer gamePak.Close()
 
-	// Check if game PAK uses Oodle and whether we can decompress it in-process.
-	var tempEventDir string
-	usesOodle := false
-	for _, m := range gamePak.CompressionMethods {
-		if strings.EqualFold(m, "Oodle") {
-			usesOodle = true
-			break
-		}
-	}
-	if usesOodle {
-		// Probe one Oodle entry; if oo2core_9_win64.dll isn't present, extract Event tree via repak.exe.
-		for k, e := range gamePak.Entries {
-			if strings.Contains(k, "wwiseaudio/event/") && strings.HasSuffix(k, ".bnk") && e.CompressionMethod != 0 {
-				if _, probeErr := gamePak.ReadEntry(e); probeErr != nil {
-					repakExe := filepath.Join(cfg.RepoRoot, "tools", "repak", "repak.exe")
-					tmpDir, mErr := os.MkdirTemp("", "obre-events-*")
-					if mErr != nil {
-						return fmt.Errorf("create temp event dir: %w", mErr)
-					}
-					defer os.RemoveAll(tmpDir)
-					fmt.Printf("[PAK] Oodle DLL not found; extracting WwiseAudio/Event via repak.exe...\n")
-					cmd := exec.Command(repakExe, "unpack", pakPath, "-o", tmpDir, "-i", "OblivionRemastered/Content/WwiseAudio/Event")
-					cmd.Stdout = os.Stdout
-					cmd.Stderr = os.Stderr
-					if err := cmd.Run(); err != nil {
-						return fmt.Errorf("repak unpack events failed: %w", err)
-					}
-					tempEventDir = tmpDir
-				}
-				break
-			}
-		}
-	}
-
-	resolveBNK := func(relPath string) (pakKey string, diskPath string, ok bool) {
+	resolveBNK := func(relPath string) (pakKey string, ok bool) {
 		// Try both direct path and OblivionRemastered/ prefix (MountPoint ../../../).
 		for _, candidate := range []string{relPath, "OblivionRemastered/" + relPath} {
 			key := strings.ToLower(candidate)
-			if pe, exists := gamePak.Entries[key]; exists {
-				if tempEventDir != "" {
-					return key, filepath.Join(tempEventDir, filepath.FromSlash(pe.Path)), true
-				}
-				return key, "", true
+			if _, exists := gamePak.Entries[key]; exists {
+				return key, true
 			}
 		}
-		return "", "", false
+		return "", false
 	}
 
 	var jobs []encodeJob
@@ -450,8 +411,8 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 		cands := bnk.ExpandTargets(vid.name)
 		var rts []resolvedBNK
 		for _, c := range cands {
-			if pk, dp, ok := resolveBNK(c.PrimaryPath); ok {
-				rts = append(rts, resolvedBNK{outPath: c.PrimaryPath, pakKey: pk, diskPath: dp, isVideo: true})
+			if pk, ok := resolveBNK(c.PrimaryPath); ok {
+				rts = append(rts, resolvedBNK{outPath: c.PrimaryPath, pakKey: pk, isVideo: true})
 			}
 		}
 		if len(rts) > 0 {
@@ -467,13 +428,13 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 		cands := bnk.ExpandTargets(entry.ConvertName)
 		var rts []resolvedBNK
 		for _, c := range cands {
-			if pk, dp, ok := resolveBNK(c.PrimaryPath); ok {
-				rts = append(rts, resolvedBNK{outPath: c.PrimaryPath, pakKey: pk, diskPath: dp, isVideo: c.IsVideo})
+			if pk, ok := resolveBNK(c.PrimaryPath); ok {
+				rts = append(rts, resolvedBNK{outPath: c.PrimaryPath, pakKey: pk, isVideo: c.IsVideo})
 				continue
 			}
 			if c.FallbackPath != "" {
-				if pk, dp, ok := resolveBNK(c.FallbackPath); ok {
-					rts = append(rts, resolvedBNK{outPath: c.FallbackPath, pakKey: pk, diskPath: dp, isVideo: c.IsVideo})
+				if pk, ok := resolveBNK(c.FallbackPath); ok {
+					rts = append(rts, resolvedBNK{outPath: c.FallbackPath, pakKey: pk, isVideo: c.IsVideo})
 				}
 			}
 		}
@@ -547,13 +508,7 @@ func runPhasePAK(cfg *config.Config, eng *mapping.Engine, modRoot string, worker
 				if err == nil {
 					bnks = make([]preparedBNK, 0, len(j.targets))
 					for _, rt := range j.targets {
-						var rawBNK []byte
-						var readErr error
-						if rt.diskPath != "" {
-							rawBNK, readErr = os.ReadFile(rt.diskPath)
-						} else {
-							rawBNK, readErr = gamePak.ReadEntry(gamePak.Entries[rt.pakKey])
-						}
+						rawBNK, readErr := gamePak.ReadEntry(gamePak.Entries[rt.pakKey])
 						if readErr != nil {
 							err = fmt.Errorf("read bnk %s: %w", rt.outPath, readErr)
 							break
