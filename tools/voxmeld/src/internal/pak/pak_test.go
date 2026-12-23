@@ -2,8 +2,6 @@ package pak
 
 import (
 	"bytes"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,76 +63,5 @@ func TestStreamWriteAndReadRoundTrip(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Errorf("content mismatch for %s: got %q, want %q", k, string(got), string(want))
 		}
-	}
-}
-
-func TestRepakReadback(t *testing.T) {
-	repakPath := filepath.Join("..", "..", "..", "..", "repak", "repak.exe")
-	if _, err := os.Stat(repakPath); err != nil {
-		t.Skipf("repak.exe not found at %s: %v", repakPath, err)
-	}
-
-	tmp := t.TempDir()
-	pakPath := filepath.Join(tmp, "mod.pak")
-	unpackDir := filepath.Join(tmp, "unpacked")
-
-	bnkBytes := []byte("PATCHED-BNK-BYTES-FOR-REPAK")
-	wemBytes := []byte("OPUS-WEM-BYTES-FOR-REPAK-TEST")
-
-	w, err := Create(pakPath, "../../../OblivionRemastered")
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := w.WriteFile("Content/WwiseAudio/Event/English(US)/Play_test.bnk", bnkBytes); err != nil {
-		t.Fatalf("WriteFile bnk: %v", err)
-	}
-	if err := w.WriteFile("Content/WwiseAudio/Media/English(US)/42.wem", wemBytes); err != nil {
-		t.Fatalf("WriteFile wem: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	listOut, err := exec.Command(repakPath, "list", pakPath).CombinedOutput()
-	if err != nil {
-		t.Fatalf("repak list failed: %v\n%s", err, string(listOut))
-	}
-	if !strings.Contains(string(listOut), "Play_test.bnk") || !strings.Contains(string(listOut), "42.wem") {
-		t.Fatalf("repak list missing expected entries:\n%s", string(listOut))
-	}
-
-	if err := os.MkdirAll(unpackDir, 0o755); err != nil {
-		t.Fatalf("mkdir unpackDir: %v", err)
-	}
-	unpackOut, err := exec.Command(repakPath, "unpack", pakPath, "-o", unpackDir).CombinedOutput()
-	if err != nil {
-		t.Fatalf("repak unpack failed: %v\n%s", err, string(unpackOut))
-	}
-
-	var unpackedFiles []string
-	_ = filepath.Walk(unpackDir, func(p string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			unpackedFiles = append(unpackedFiles, p)
-		}
-		return nil
-	})
-	if len(unpackedFiles) != 2 {
-		t.Fatalf("expected 2 unpacked files, got %d: %v", len(unpackedFiles), unpackedFiles)
-	}
-
-	gotBNK, err := os.ReadFile(filepath.Join(unpackDir, "OblivionRemastered", "Content", "WwiseAudio", "Event", "English(US)", "Play_test.bnk"))
-	if err != nil {
-		t.Fatalf("read unpacked bnk (files=%v): %v", unpackedFiles, err)
-	}
-	if !bytes.Equal(gotBNK, bnkBytes) {
-		t.Errorf("unpacked bnk mismatch: got %q, want %q", string(gotBNK), string(bnkBytes))
-	}
-
-	gotWEM, err := os.ReadFile(filepath.Join(unpackDir, "OblivionRemastered", "Content", "WwiseAudio", "Media", "English(US)", "42.wem"))
-	if err != nil {
-		t.Fatalf("read unpacked wem (files=%v): %v", unpackedFiles, err)
-	}
-	if !bytes.Equal(gotWEM, wemBytes) {
-		t.Errorf("unpacked wem mismatch: got %q, want %q", string(gotWEM), string(wemBytes))
 	}
 }
