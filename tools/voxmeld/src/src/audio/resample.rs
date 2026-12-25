@@ -129,9 +129,26 @@ pub fn resample_and_gain(input: &[f32], in_rate: u32, out_rate: u32, gain_lin: f
             let s: &[f32; TAPS] = input[start as usize..start as usize + TAPS]
                 .try_into()
                 .unwrap();
-            for k in 0..TAPS {
-                acc += s[k] * coeffs[k];
+            let mut a0 = s[0] * coeffs[0];
+            let mut a1 = s[1] * coeffs[1];
+            let mut a2 = s[2] * coeffs[2];
+            let mut a3 = s[3] * coeffs[3];
+            let mut a4 = s[4] * coeffs[4];
+            let mut a5 = s[5] * coeffs[5];
+            let mut a6 = s[6] * coeffs[6];
+            let mut a7 = s[7] * coeffs[7];
+            for g in 1..4 {
+                let b = g * 8;
+                a0 += s[b] * coeffs[b];
+                a1 += s[b + 1] * coeffs[b + 1];
+                a2 += s[b + 2] * coeffs[b + 2];
+                a3 += s[b + 3] * coeffs[b + 3];
+                a4 += s[b + 4] * coeffs[b + 4];
+                a5 += s[b + 5] * coeffs[b + 5];
+                a6 += s[b + 6] * coeffs[b + 6];
+                a7 += s[b + 7] * coeffs[b + 7];
             }
+            acc = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
         } else {
             for (k, &c) in coeffs.iter().enumerate() {
                 let idx = start + (k as isize);

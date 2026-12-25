@@ -78,8 +78,9 @@ fn decode_auto(input: &[u8]) -> Result<audio::DecodedAudio, String> {
 impl Encoder for NativeEncoder {
     fn encode_bytes(&self, input: &[u8]) -> Result<Vec<u8>, String> {
         let decoded = decode_auto(input)?;
-        let mono = decoded.to_mono();
-        let pcm_48k = resample_and_gain(&mono, decoded.sample_rate, SAMPLE_RATE, self.gain_linear);
+        let sample_rate = decoded.sample_rate;
+        let mono = decoded.into_mono();
+        let pcm_48k = resample_and_gain(&mono, sample_rate, SAMPLE_RATE, self.gain_linear);
         CeltEncoder::encode_pcm_to_wem(&pcm_48k, self.bitrate_bps)
     }
 

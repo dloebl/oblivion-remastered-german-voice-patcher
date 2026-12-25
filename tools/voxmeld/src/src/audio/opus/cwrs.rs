@@ -1,10 +1,45 @@
 //! RFC 6716 §4.3.4 Combinatorial Pyramid Vector Quantization (PVQ / CWRS)
 //! and bit-exact recursive band splitting (`quant_partition`).
 
+use std::sync::OnceLock;
+
 use super::range::EcEnc;
 use super::tables::{
     bits2pulses, cache_max_bits, get_pulses, pulses2bits, BITRES, LOG_N, QTHETA_OFFSET,
 };
+
+const PVQ_U_ROWS: usize = 15;
+const PVQ_U_COLS: usize = 178;
+
+static PVQ_U_TABLE: OnceLock<Box<[[u32; PVQ_U_COLS]; PVQ_U_ROWS]>> = OnceLock::new();
+
+#[inline]
+fn get_pvq_u_table() -> &'static [[u32; PVQ_U_COLS]; PVQ_U_ROWS] {
+    PVQ_U_TABLE.get_or_init(|| {
+        let mut t = Box::new([[0u32; PVQ_U_COLS]; PVQ_U_ROWS]);
+        t[0][0] = 1;
+        for k in 1..PVQ_U_COLS {
+            t[1][k] = 1;
+        }
+        for n in 2..PVQ_U_ROWS {
+            for k in 1..PVQ_U_COLS {
+                t[n][k] = t[n - 1][k]
+                    .wrapping_add(t[n][k - 1])
+                    .wrapping_add(t[n - 1][k - 1]);
+            }
+        }
+        t
+    })
+}
+
+#[inline(always)]
+fn pvq_u(table: &[[u32; PVQ_U_COLS]; PVQ_U_ROWS], n: usize, k: usize) -> u32 {
+    if n <= k {
+        table[n][k]
+    } else {
+        table[k][n]
+    }
+}
 
 #[inline]
 fn unext(u: &mut [u32], len: usize, mut ui0: u32) {
@@ -17,8 +52,8 @@ fn unext(u: &mut [u32], len: usize, mut ui0: u32) {
 }
 
 /// Encodes a signed pulse vector `iy[0..n]` with L1-norm `k` into `(index, total)`
-/// matching RFC 6716 §4.3.4.2 (`cwrs.c:icwrs`) bit-for-bit with zero heap allocations
-/// for all CELT pulse counts (`total_k <= 128`).
+/// matching RFC 6716 §4.3.4.2 (`cwrs.c:icwrs`) bit-for-bit in O(N) using the
+/// precomputed `U(n, k)` table (zero heap allocations).
 pub fn icwrs(iy: &[i32]) -> (u32, u32) {
     let n = iy.len();
     let total_k: usize = iy.iter().map(|&v| v.unsigned_abs() as usize).sum();
@@ -28,14 +63,29 @@ pub fn icwrs(iy: &[i32]) -> (u32, u32) {
     if n == 1 {
         return (u32::from(iy[0] < 0), 2);
     }
-    let mut stack_u = [0u32; 130];
-    let mut heap_u;
-    let u: &mut [u32] = if total_k + 2 <= stack_u.len() {
-        &mut stack_u[..total_k + 2]
-    } else {
-        heap_u = vec![0u32; total_k + 2];
-        &mut heap_u[..]
-    };
+    if n.min(total_k + 1) < PVQ_U_ROWS && n.max(total_k + 1) < PVQ_U_COLS {
+        let table = get_pvq_u_table();
+        let mut k = iy[n - 1].unsigned_abs() as usize;
+        let mut i = u32::from(iy[n - 1] < 0);
+        let mut m = 2usize;
+        for j in (0..n - 1).rev() {
+            i = i.wrapping_add(pvq_u(table, m, k));
+            let yj = iy[j];
+            k += yj.unsigned_abs() as usize;
+            if yj < 0 {
+                i = i.wrapping_add(pvq_u(table, m, k + 1));
+            }
+            m += 1;
+        }
+        let total = pvq_u(table, n, k).wrapping_add(pvq_u(table, n, k + 1));
+        return (i, total);
+    }
+    icwrs_unext(iy, total_k)
+}
+
+fn icwrs_unext(iy: &[i32], total_k: usize) -> (u32, u32) {
+    let n = iy.len();
+    let mut u = vec![0u32; total_k + 2];
     u[0] = 0;
     for k in 1..=total_k + 1 {
         u[k] = ((k as u32) << 1) - 1;
@@ -50,7 +100,7 @@ pub fn icwrs(iy: &[i32]) -> (u32, u32) {
     }
     while j > 0 {
         j -= 1;
-        unext(u, total_k + 2, 0);
+        unext(&mut u, total_k + 2, 0);
         i = i.wrapping_add(u[k]);
         k += iy[j].unsigned_abs() as usize;
         if iy[j] < 0 {
@@ -70,7 +120,7 @@ pub fn encode_pulses(iy: &[i32], enc: &mut EcEnc) {
 }
 
 /// Greedy PVQ search (`alg_quant`, RFC 6716 §4.3.4.1, `spread = SPREAD_NONE`)
-/// with zero heap allocations for all CELT band sizes (`n <= 176`).
+/// with zero heap allocations and pre-scaled float `2*iy + 1` array.
 pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
     let n = x.len();
     if k == 0 || n == 0 {
@@ -79,8 +129,10 @@ pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
     debug_assert!(n <= 176);
     let mut iy_buf = [0i32; 176];
     let mut abs_buf = [0.0f32; 176];
+    let mut iy_2p1_buf = [1.0f32; 176];
     let iy = &mut iy_buf[..n];
     let abs_x = &mut abs_buf[..n];
+    let iy_2p1 = &mut iy_2p1_buf[..n];
 
     let mut l1 = 0.0f32;
     for i in 0..n {
@@ -99,6 +151,7 @@ pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
             let p = (abs_x[i] * scale) as i32;
             if p > 0 {
                 iy[i] = p;
+                iy_2p1[i] = (2 * p + 1) as f32;
                 xy += abs_x[i] * (p as f32);
                 yy += (p * p) as f32;
                 pulses_left -= p as usize;
@@ -112,7 +165,7 @@ pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
         let mut best_den = 1.0f32;
         for j in 0..n {
             let rxy = xy + abs_x[j];
-            let ryy = yy + (2 * iy[j] + 1) as f32;
+            let ryy = yy + iy_2p1[j];
             let num = rxy * rxy;
             if num * best_den > best_num * ryy {
                 best_num = num;
@@ -121,8 +174,9 @@ pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
             }
         }
         xy += abs_x[best_id];
-        yy += (2 * iy[best_id] + 1) as f32;
+        yy += iy_2p1[best_id];
         iy[best_id] += 1;
+        iy_2p1[best_id] += 2.0;
     }
 
     for i in 0..n {
@@ -330,5 +384,20 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 18);
+    }
+
+    #[test]
+    fn test_icwrs_table_matches_unext() {
+        let cases: &[&[i32]] = &[
+            &[1, -2, 0, 3, -1, 0, 2, -1],
+            &[-4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+            &[0, 1, -1, 2, -2, 1, 0, -1, 0, 0, 1, -1],
+            &[5, -3],
+            &[0, 0, 0, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        ];
+        for &vec in cases {
+            let k: usize = vec.iter().map(|v| v.unsigned_abs() as usize).sum();
+            assert_eq!(icwrs(vec), icwrs_unext(vec, k), "mismatch for {vec:?}");
+        }
     }
 }

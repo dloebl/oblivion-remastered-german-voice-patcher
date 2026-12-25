@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use voxmeld::bnk;
 use voxmeld::bsa;
 use voxmeld::config::{self, Config};
+use voxmeld::crypto::sha1_digest;
 use voxmeld::mapping;
 use voxmeld::pak;
 use voxmeld::wem::{self, Encoder, NativeEncoder};
@@ -465,11 +466,13 @@ struct PreparedBnk {
     out_path: String,
     wem_out_path: String,
     data: Vec<u8>,
+    sha1: [u8; 20],
 }
 
 struct EncodedResult {
     audio_name: String,
     wem_data: Vec<u8>,
+    wem_sha1: [u8; 20],
     bnks: Vec<PreparedBnk>,
     err: Option<String>,
 }
@@ -653,10 +656,12 @@ fn run_phase_pak(
                         Err(e) => EncodedResult {
                             audio_name: j.audio_name,
                             wem_data: Vec::new(),
+                            wem_sha1: [0u8; 20],
                             bnks: Vec::new(),
                             err: Some(e),
                         },
                         Ok(wem_data) => {
+                            let wem_sha1 = sha1_digest(&wem_data);
                             let mut bnks = Vec::with_capacity(j.targets.len());
                             let mut target_err = None;
                             for rt in &j.targets {
@@ -671,6 +676,7 @@ fn run_phase_pak(
                                         if let Ok((patched_bnk, media_id)) =
                                             bnk::patch(&raw_bnk, wem_data.len() as u32)
                                         {
+                                            let bnk_sha1 = sha1_digest(&patched_bnk);
                                             bnks.push(PreparedBnk {
                                                 out_path: rt.out_path.clone(),
                                                 wem_out_path: bnk::media_out_path(
@@ -678,6 +684,7 @@ fn run_phase_pak(
                                                     rt.is_video,
                                                 ),
                                                 data: patched_bnk,
+                                                sha1: bnk_sha1,
                                             });
                                         }
                                     }
@@ -686,6 +693,7 @@ fn run_phase_pak(
                             EncodedResult {
                                 audio_name: j.audio_name,
                                 wem_data,
+                                wem_sha1,
                                 bnks,
                                 err: target_err,
                             }
@@ -717,11 +725,11 @@ fn run_phase_pak(
                 continue;
             }
             for pb in r.bnks {
-                pw.write_file(&pb.out_path, &pb.data)
+                pw.write_file_prehashed(&pb.out_path, &pb.data, pb.sha1)
                     .map_err(|e| format!("write bnk {}: {e}", pb.out_path))?;
                 let wem_key = pb.wem_out_path.to_lowercase();
                 if written_media.insert(wem_key) {
-                    pw.write_file(&pb.wem_out_path, &r.wem_data)
+                    pw.write_file_prehashed(&pb.wem_out_path, &r.wem_data, r.wem_sha1)
                         .map_err(|e| format!("write wem {}: {e}", pb.wem_out_path))?;
                     written_wems += 1;
                 } else {

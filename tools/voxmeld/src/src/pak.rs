@@ -45,12 +45,21 @@ impl Writer {
     }
 
     pub fn write_file(&mut self, rel_path: &str, data: &[u8]) -> Result<(), String> {
+        let sum = sha1_digest(data);
+        self.write_file_prehashed(rel_path, data, sum)
+    }
+
+    pub fn write_file_prehashed(
+        &mut self,
+        rel_path: &str,
+        data: &[u8],
+        sum: [u8; 20],
+    ) -> Result<(), String> {
         if self.closed {
             return Err("pak writer is closed".to_string());
         }
         let norm = rel_path.replace('\\', "/");
         let norm = norm.strip_prefix('/').unwrap_or(&norm).to_string();
-        let sum = sha1_digest(data);
         let size = data.len() as u64;
 
         let mut hdr = [0u8; ENTRY_HEADER_SIZE];

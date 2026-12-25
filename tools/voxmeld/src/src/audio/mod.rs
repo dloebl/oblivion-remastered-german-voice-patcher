@@ -13,6 +13,14 @@ pub struct DecodedAudio {
 }
 
 impl DecodedAudio {
+    /// Downmixes interleaved audio to mono `f32` samples (zero-copy when already mono).
+    pub fn into_mono(self) -> Vec<f32> {
+        if self.channels <= 1 {
+            return self.samples;
+        }
+        self.to_mono()
+    }
+
     /// Downmixes interleaved audio to mono `f32` samples.
     pub fn to_mono(&self) -> Vec<f32> {
         if self.channels <= 1 {
