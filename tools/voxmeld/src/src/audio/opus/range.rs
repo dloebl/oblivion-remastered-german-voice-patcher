@@ -9,7 +9,7 @@ const EC_CODE_BOT: u32 = EC_CODE_TOP >> EC_SYM_BITS; // 0x0080_0000
 const EC_UINT_BITS: u32 = 8;
 
 pub struct EcEnc {
-    buf: Vec<u8>,
+    buf: [u8; 1280],
     storage: usize,
     /// Offset of the next raw-bits byte from the end of `buf` (grows inward from `storage`).
     end_offs: usize,
@@ -27,9 +27,10 @@ pub struct EcEnc {
 
 impl EcEnc {
     pub fn new(size: usize) -> Self {
+        debug_assert!(size <= 1280);
         Self {
-            buf: vec![0u8; size],
-            storage: size,
+            buf: [0u8; 1280],
+            storage: size.min(1280),
             end_offs: 0,
             end_window: 0,
             nend_bits: 0,
@@ -208,8 +209,8 @@ impl EcEnc {
         nbits - l
     }
 
-    /// Finalizes the range-coded stream and returns the encoded byte buffer.
-    pub fn done(mut self) -> Vec<u8> {
+    /// Finalizes the range-coded stream and writes it into `dst` (must have length `storage`).
+    pub fn done_into(mut self, dst: &mut [u8]) {
         let mut l = (EC_CODE_BITS as i32) - (32 - self.rng.leading_zeros() as i32);
         let mut msk = (EC_CODE_TOP - 1) >> (l as u32);
         let mut end = (self.val.wrapping_add(msk)) & !msk;
@@ -227,7 +228,6 @@ impl EcEnc {
             self.carry_out(0);
         }
 
-        // Flush remaining raw bits at the end of the buffer.
         let mut window = self.end_window;
         let mut used = self.nend_bits;
         while used >= (EC_SYM_BITS as i32) {
@@ -236,7 +236,6 @@ impl EcEnc {
             used -= EC_SYM_BITS as i32;
         }
         if !self.error {
-            // Zero-fill gap between range-coded prefix and raw-bits suffix.
             let gap_start = self.offs;
             let gap_end = self.storage - self.end_offs;
             for b in &mut self.buf[gap_start..gap_end] {
@@ -246,7 +245,7 @@ impl EcEnc {
                 if self.end_offs >= self.storage {
                     self.error = true;
                 } else {
-                    let l_rem = -(l);
+                    let l_rem = -l;
                     if self.offs + self.end_offs >= self.storage && l_rem < used {
                         window &= (1u32 << (l_rem.max(0) as u32)) - 1;
                         self.error = true;
@@ -256,7 +255,14 @@ impl EcEnc {
                 }
             }
         }
-        self.buf
+        dst.copy_from_slice(&self.buf[..self.storage]);
+    }
+
+    /// Finalizes the range-coded stream and returns the encoded byte buffer.
+    pub fn done(self) -> Vec<u8> {
+        let mut out = vec![0u8; self.storage];
+        self.done_into(&mut out);
+        out
     }
 }
 

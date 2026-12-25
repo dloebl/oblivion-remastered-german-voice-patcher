@@ -118,18 +118,17 @@ pub fn resample_and_gain(input: &[f32], in_rate: u32, out_rate: u32, gain_lin: f
     let up = table.up;
     let down = table.down;
 
-    let mut num = 0usize;
+    let mut base_in = 0isize;
+    let mut phase = 0usize;
     for _ in 0..out_len {
-        let base_in = (num / up) as isize;
-        let phase = num % up;
-        num += down;
-
         let coeffs = &table.phases[phase];
         let start = base_in - (HALF_TAPS as isize - 1);
         let mut acc = 0.0f32;
 
         if start >= 0 && start + (TAPS as isize) <= in_len {
-            let s = &input[start as usize..start as usize + TAPS];
+            let s: &[f32; TAPS] = input[start as usize..start as usize + TAPS]
+                .try_into()
+                .unwrap();
             for k in 0..TAPS {
                 acc += s[k] * coeffs[k];
             }
@@ -143,6 +142,12 @@ pub fn resample_and_gain(input: &[f32], in_rate: u32, out_rate: u32, gain_lin: f
         }
 
         out.push((acc * gain_lin).clamp(-1.0, 1.0));
+
+        phase += down;
+        while phase >= up {
+            phase -= up;
+            base_in += 1;
+        }
     }
 
     out

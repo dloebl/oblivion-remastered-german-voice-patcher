@@ -17,7 +17,8 @@ fn unext(u: &mut [u32], len: usize, mut ui0: u32) {
 }
 
 /// Encodes a signed pulse vector `iy[0..n]` with L1-norm `k` into `(index, total)`
-/// matching RFC 6716 §4.3.4.2 (`cwrs.c:icwrs`) bit-for-bit.
+/// matching RFC 6716 §4.3.4.2 (`cwrs.c:icwrs`) bit-for-bit with zero heap allocations
+/// for all CELT pulse counts (`total_k <= 128`).
 pub fn icwrs(iy: &[i32]) -> (u32, u32) {
     let n = iy.len();
     let total_k: usize = iy.iter().map(|&v| v.unsigned_abs() as usize).sum();
@@ -27,7 +28,14 @@ pub fn icwrs(iy: &[i32]) -> (u32, u32) {
     if n == 1 {
         return (u32::from(iy[0] < 0), 2);
     }
-    let mut u = vec![0u32; total_k + 2];
+    let mut stack_u = [0u32; 130];
+    let mut heap_u;
+    let u: &mut [u32] = if total_k + 2 <= stack_u.len() {
+        &mut stack_u[..total_k + 2]
+    } else {
+        heap_u = vec![0u32; total_k + 2];
+        &mut heap_u[..]
+    };
     u[0] = 0;
     for k in 1..=total_k + 1 {
         u[k] = ((k as u32) << 1) - 1;
@@ -42,7 +50,7 @@ pub fn icwrs(iy: &[i32]) -> (u32, u32) {
     }
     while j > 0 {
         j -= 1;
-        unext(&mut u, total_k + 2, 0);
+        unext(u, total_k + 2, 0);
         i = i.wrapping_add(u[k]);
         k += iy[j].unsigned_abs() as usize;
         if iy[j] < 0 {
@@ -61,41 +69,39 @@ pub fn encode_pulses(iy: &[i32], enc: &mut EcEnc) {
     }
 }
 
-/// Greedy PVQ search (`alg_quant`, RFC 6716 §4.3.4.1, `spread = SPREAD_NONE`).
+/// Greedy PVQ search (`alg_quant`, RFC 6716 §4.3.4.1, `spread = SPREAD_NONE`)
+/// with zero heap allocations for all CELT band sizes (`n <= 176`).
 pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
     let n = x.len();
     if k == 0 || n == 0 {
         return;
     }
-    let mut iy = vec![0i32; n];
-    let mut signs = vec![false; n];
-    let mut abs_x = vec![0.0f32; n];
+    debug_assert!(n <= 176);
+    let mut iy_buf = [0i32; 176];
+    let mut abs_buf = [0.0f32; 176];
+    let iy = &mut iy_buf[..n];
+    let abs_x = &mut abs_buf[..n];
 
+    let mut l1 = 0.0f32;
     for i in 0..n {
-        if x[i] < 0.0 {
-            signs[i] = true;
-            abs_x[i] = -x[i];
-        } else {
-            abs_x[i] = x[i];
-        }
+        let a = x[i].abs();
+        abs_x[i] = a;
+        l1 += a;
     }
 
     let mut xy = 0.0f32;
     let mut yy = 0.0f32;
     let mut pulses_left = k;
 
-    if k > n / 2 {
-        let l1: f32 = abs_x.iter().sum();
-        if l1 > 1e-12 {
-            let scale = ((k as f32) - 0.5) / l1;
-            for i in 0..n {
-                let p = (abs_x[i] * scale).floor() as i32;
-                if p > 0 {
-                    iy[i] = p;
-                    xy += abs_x[i] * (p as f32);
-                    yy += (p * p) as f32;
-                    pulses_left -= p as usize;
-                }
+    if k > n / 2 && l1 > 1e-12 {
+        let scale = ((k as f32) - 0.5) / l1;
+        for i in 0..n {
+            let p = (abs_x[i] * scale) as i32;
+            if p > 0 {
+                iy[i] = p;
+                xy += abs_x[i] * (p as f32);
+                yy += (p * p) as f32;
+                pulses_left -= p as usize;
             }
         }
     }
@@ -106,7 +112,7 @@ pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
         let mut best_den = 1.0f32;
         for j in 0..n {
             let rxy = xy + abs_x[j];
-            let ryy = yy + 2.0 * (iy[j] as f32) + 1.0;
+            let ryy = yy + (2 * iy[j] + 1) as f32;
             let num = rxy * rxy;
             if num * best_den > best_num * ryy {
                 best_num = num;
@@ -115,17 +121,17 @@ pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
             }
         }
         xy += abs_x[best_id];
-        yy += 2.0 * (iy[best_id] as f32) + 1.0;
+        yy += (2 * iy[best_id] + 1) as f32;
         iy[best_id] += 1;
     }
 
     for i in 0..n {
-        if signs[i] {
+        if x[i] < 0.0 {
             iy[i] = -iy[i];
         }
     }
 
-    encode_pulses(&iy, enc);
+    encode_pulses(iy, enc);
 }
 
 /// RFC 6716 exact `bitexact_cos` (Q15 cosine for `x` in `0..=16384`, matches `bands.c:67`).

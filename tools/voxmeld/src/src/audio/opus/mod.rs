@@ -78,9 +78,9 @@ impl CeltEncoder {
             enc.enc_bit_logp(1, 15);
             self.old_band_e.fill(-9.0);
             self.frame_count += 1;
-            let mut pkt = Vec::with_capacity(1 + payload_bytes);
-            pkt.push(OPUS_TOC_CELT_FB_20MS_MONO);
-            pkt.extend_from_slice(&enc.done());
+            let mut pkt = vec![0u8; 1 + payload_bytes];
+            pkt[0] = OPUS_TOC_CELT_FB_20MS_MONO;
+            enc.done_into(&mut pkt[1..]);
             return pkt;
         }
         enc.enc_bit_logp(0, 15);
@@ -198,9 +198,9 @@ impl CeltEncoder {
         }
 
         self.frame_count += 1;
-        let mut pkt = Vec::with_capacity(1 + payload_bytes);
-        pkt.push(OPUS_TOC_CELT_FB_20MS_MONO);
-        pkt.extend_from_slice(&enc.done());
+        let mut pkt = vec![0u8; 1 + payload_bytes];
+        pkt[0] = OPUS_TOC_CELT_FB_20MS_MONO;
+        enc.done_into(&mut pkt[1..]);
         pkt
     }
 
