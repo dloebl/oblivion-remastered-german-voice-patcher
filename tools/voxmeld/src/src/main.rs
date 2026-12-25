@@ -1,0 +1,854 @@
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::bounded;
+
+use voxmeld::bnk;
+use voxmeld::bsa;
+use voxmeld::config::{self, Config};
+use voxmeld::mapping;
+use voxmeld::pak;
+use voxmeld::wem::{self, Encoder, FFmpegEncoder, LibavEncoder};
+
+struct CliArgs {
+    repo_root: String,
+    phase: String,
+    input_file: String,
+    output_file: String,
+    obre_dir: String,
+    orig_dir: String,
+    backup_dir: String,
+    bitrate: String,
+    gain_db: String,
+    workers: usize,
+    encoder_mode: String,
+    complexity: i32,
+    pak_path: String,
+    baseline_dir: String,
+    ignore_mismatch: bool,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self {
+            repo_root: ".".to_string(),
+            phase: "check".to_string(),
+            input_file: String::new(),
+            output_file: String::new(),
+            obre_dir: String::new(),
+            orig_dir: String::new(),
+            backup_dir: String::new(),
+            bitrate: String::new(),
+            gain_db: String::new(),
+            workers,
+            encoder_mode: "libav".to_string(),
+            complexity: 3,
+            pak_path: String::new(),
+            baseline_dir: String::new(),
+            ignore_mismatch: false,
+        }
+    }
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut cfg = CliArgs::default();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw = &args[i];
+        if raw == "-h" || raw == "--help" || raw == "-help" {
+            print_usage();
+            process::exit(0);
+        }
+        let stripped = raw
+            .strip_prefix("--")
+            .or_else(|| raw.strip_prefix('-'))
+            .ok_or_else(|| format!("unexpected positional argument: {raw}"))?;
+
+        let (name, inline_val) = match stripped.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (stripped, None),
+        };
+
+        let mut next_val = |flag_name: &str| -> Result<String, String> {
+            if let Some(v) = inline_val {
+                return Ok(v.to_string());
+            }
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("flag -{flag_name} requires a value"))
+        };
+
+        match name {
+            "root" => cfg.repo_root = next_val("root")?,
+            "phase" => cfg.phase = next_val("phase")?,
+            "in" => cfg.input_file = next_val("in")?,
+            "out" => cfg.output_file = next_val("out")?,
+            "obre" => cfg.obre_dir = next_val("obre")?,
+            "orig" => cfg.orig_dir = next_val("orig")?,
+            "backup" => cfg.backup_dir = next_val("backup")?,
+            "bitrate" => cfg.bitrate = next_val("bitrate")?,
+            "gain" => cfg.gain_db = next_val("gain")?,
+            "workers" => {
+                let s = next_val("workers")?;
+                cfg.workers = s
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid integer for -workers: {s}"))?;
+            }
+            "encoder" => cfg.encoder_mode = next_val("encoder")?,
+            "complexity" => {
+                let s = next_val("complexity")?;
+                cfg.complexity = s
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid integer for -complexity: {s}"))?;
+            }
+            "pak" => cfg.pak_path = next_val("pak")?,
+            "baseline" => cfg.baseline_dir = next_val("baseline")?,
+            "ignore-mismatch" => {
+                if let Some(v) = inline_val {
+                    cfg.ignore_mismatch = v.eq_ignore_ascii_case("true") || v == "1";
+                } else {
+                    cfg.ignore_mismatch = true;
+                }
+            }
+            other => return Err(format!("unknown flag: -{other}")),
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+fn print_usage() {
+    println!("Usage: patcher [flags]");
+    println!("  -root <path>         path to patcher repository root (default \".\")");
+    println!("  -phase <phase>       check, bsa, wem, pak, all, verify, diff-bsa (default \"check\")");
+    println!("  -in <file>           input audio/video file (for -phase wem)");
+    println!("  -out <path>          output file (for -phase wem) or Mod output directory");
+    println!("  -obre <dir>          override DIRECTORY_OBRE");
+    println!("  -orig <dir>          override DIRECTORY_ORIGINAL");
+    println!("  -backup <dir>        override DIRECTORY_BACKUP");
+    println!("  -bitrate <rate>      override OPUS_BITRATE (e.g. 96k)");
+    println!("  -gain <dB>           override OPUS_GAIN_DB (e.g. -4.6)");
+    println!("  -workers <n>         parallel encode workers for pak/all");
+    println!("  -encoder <mode>      audio encoder backend: libav, pipe (default \"libav\")");
+    println!("  -complexity <0..10>  libopus complexity 0..10 (default 3)");
+    println!("  -pak <file>          path to .pak file (for -phase verify)");
+    println!("  -baseline <dir>      path to baseline Mod/BSA directory (for -phase diff-bsa)");
+    println!("  -ignore-mismatch     ignore original BSA size mismatch");
+}
+
+fn main() {
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            process::exit(2);
+        }
+    };
+
+    let cfg = match Config::load_with_overrides(
+        Path::new(&cli.repo_root),
+        &cli.obre_dir,
+        &cli.orig_dir,
+        &cli.backup_dir,
+        &cli.bitrate,
+        &cli.gain_db,
+        cli.ignore_mismatch,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            process::exit(1);
+        }
+    };
+
+    let eng = match mapping::Engine::load(&cfg.custom_dir(), &cfg.language) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            process::exit(1);
+        }
+    };
+
+    let mod_root = if !cli.output_file.is_empty() && cli.phase != "wem" {
+        PathBuf::from(&cli.output_file)
+    } else {
+        cfg.repo_root.join("Mod")
+    };
+
+    let start = Instant::now();
+    match cli.phase.as_str() {
+        "check" => {
+            println!("Oblivion Remastered German Voice Patcher ({})", cfg.version);
+            println!("  Language:        {}", cfg.language);
+            println!("  Opus bitrate:    {}", cfg.opus_bitrate);
+            println!("  Opus gain (dB):  {}", cfg.opus_gain_db);
+            println!("  Ignore mismatch: {}", cfg.ignore_mismatch);
+            println!(
+                "  Expected audios: {} (with DLC: {})",
+                cfg.amounts.expected_amount_audios, cfg.amounts.expected_amount_audios_with_dlc
+            );
+            println!(
+                "  Expected BNKs:   {} (with DLC: {})",
+                cfg.amounts.expected_amount_bnks, cfg.amounts.expected_amount_bnks_with_dlc
+            );
+            println!("  Folder renames:  {}", eng.folder_map.len());
+            println!("  Race alts:       {}", eng.race_alternatives.len());
+            println!(
+                "  Replacements:    {} (optional: {})",
+                eng.replacements.len(),
+                eng.replacements_optional.len()
+            );
+        }
+        "bsa" => {
+            if let Err(e) = run_phase_bsa(&cfg, &eng, &mod_root) {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "wem" => {
+            if let Err(e) = run_phase_wem(
+                &cfg,
+                &cli.encoder_mode,
+                cli.complexity,
+                &cli.input_file,
+                &cli.output_file,
+            ) {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "pak" => {
+            if let Err(e) = run_phase_pak(
+                &cfg,
+                &eng,
+                &mod_root,
+                cli.workers,
+                &cli.encoder_mode,
+                cli.complexity,
+            ) {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "all" => {
+            let (bsa_res, pak_res) = std::thread::scope(|s| {
+                let bsa_handle = s.spawn(|| run_phase_bsa(&cfg, &eng, &mod_root));
+                let pak_handle = s.spawn(|| {
+                    run_phase_pak(
+                        &cfg,
+                        &eng,
+                        &mod_root,
+                        cli.workers,
+                        &cli.encoder_mode,
+                        cli.complexity,
+                    )
+                });
+                (
+                    bsa_handle.join().unwrap_or_else(|_| Err("BSA thread panicked".to_string())),
+                    pak_handle.join().unwrap_or_else(|_| Err("PAK thread panicked".to_string())),
+                )
+            });
+            if let Err(e) = bsa_res {
+                eprintln!("ERROR: BSA phase failed: {e}");
+                process::exit(1);
+            }
+            if let Err(e) = pak_res {
+                eprintln!("ERROR: PAK phase failed: {e}");
+                process::exit(1);
+            }
+            println!("\nALL DONE in {:?}", start.elapsed());
+        }
+        "verify" => {
+            let target_pak = if cli.pak_path.is_empty() {
+                mod_root
+                    .join("Content")
+                    .join("Paks")
+                    .join("~mods")
+                    .join(format!(
+                        "german-voices-oblivion-remastered-voxmeld_{}_P.pak",
+                        cfg.version
+                    ))
+            } else {
+                PathBuf::from(&cli.pak_path)
+            };
+            if let Err(e) = run_phase_verify(&target_pak) {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        "diff-bsa" => {
+            if cli.baseline_dir.is_empty() {
+                eprintln!("ERROR: -baseline <dir> is required for -phase diff-bsa");
+                process::exit(2);
+            }
+            let new_dir = mod_root
+                .join("Content")
+                .join("Dev")
+                .join("ObvData")
+                .join("Data");
+            if let Err(e) = run_phase_diff_bsa(Path::new(&cli.baseline_dir), &new_dir) {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
+        other => {
+            eprintln!(
+                "ERROR: unknown phase {other:?} (available: check, bsa, wem, pak, all, verify, diff-bsa)"
+            );
+            process::exit(2);
+        }
+    }
+}
+
+fn create_encoder(
+    cfg: &Config,
+    mode: &str,
+    complexity: i32,
+) -> Result<(Arc<dyn Encoder>, String), String> {
+    match mode.to_lowercase().as_str() {
+        "libav" => match LibavEncoder::new(
+            &cfg.repo_root,
+            &cfg.opus_bitrate,
+            &cfg.opus_gain_db,
+            complexity,
+        ) {
+            Ok(enc) => Ok((
+                Arc::new(enc),
+                format!("libav (in-process, complexity={complexity})"),
+            )),
+            Err(libav_err) => {
+                let ffmpeg_path = wem::find_ffmpeg(&cfg.repo_root)
+                    .map_err(|f_err| format!("libav: {libav_err}; pipe fallback: {f_err}"))?;
+                let pe = FFmpegEncoder::new(ffmpeg_path, &cfg.opus_bitrate, &cfg.opus_gain_db)?;
+                Ok((Arc::new(pe), "ffmpeg pipe (fallback)".to_string()))
+            }
+        },
+        "pipe" => {
+            let ffmpeg_path = wem::find_ffmpeg(&cfg.repo_root)?;
+            let pe = FFmpegEncoder::new(ffmpeg_path, &cfg.opus_bitrate, &cfg.opus_gain_db)?;
+            Ok((Arc::new(pe), "ffmpeg pipe".to_string()))
+        }
+        other => Err(format!("unknown encoder {other:?} (available: libav, pipe)")),
+    }
+}
+
+fn run_phase_wem(
+    cfg: &Config,
+    mode: &str,
+    complexity: i32,
+    in_path: &str,
+    out_path: &str,
+) -> Result<(), String> {
+    let (enc, label) = create_encoder(cfg, mode, complexity)?;
+    if in_path.is_empty() || out_path.is_empty() {
+        println!(
+            "WEM encoder ready: backend={label} bitrate={} gain={} dB",
+            cfg.opus_bitrate, cfg.opus_gain_db
+        );
+        println!("Use -in <audio.mp3|video.bik> -out <output.wem> to encode a single file.");
+        return Ok(());
+    }
+    let data = enc.encode_file(Path::new(in_path))?;
+    let out_p = Path::new(out_path);
+    if let Some(parent) = out_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+        }
+    }
+    fs::write(out_p, &data).map_err(|e| format!("write {out_path}: {e}"))?;
+    let info = wem::validate_wem(&data)?;
+    println!(
+        "Encoded {in_path} -> {out_path} (bytes={} samples={} packets={} preSkip={})",
+        data.len(),
+        info.samples,
+        info.packet_count,
+        info.pre_skip
+    );
+    Ok(())
+}
+
+fn run_phase_bsa(cfg: &Config, eng: &mapping::Engine, mod_root: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let orig_res = cfg.resolve_original_bsas()?;
+    for w in &orig_res.warnings {
+        println!("WARN: {w}");
+    }
+
+    let (remaster_paths, using_backup) = cfg.resolve_remaster_bsas()?;
+    println!(
+        "[BSA] Opening original BSAs ({} base, {} optional DLC)...",
+        orig_res.base.len(),
+        orig_res.optional_dlc.len()
+    );
+    let mut orig_paths = orig_res.base.clone();
+    orig_paths.extend(orig_res.optional_dlc.clone());
+    let orig_set = bsa::ArchiveSet::open_set(&orig_paths)?;
+
+    let custom_dir = cfg.custom_dir();
+    let orig_index = eng.build_original_index(
+        &orig_set.all_paths(),
+        orig_res.has_optional_dlc,
+        Some(|rel: &str| custom_dir.join(rel).is_file()),
+    );
+    let stats = mapping::validate_counts(&orig_index, cfg.expected_audios(orig_res.has_optional_dlc));
+    println!(
+        "[BSA] Indexed {} German voice files (expected {}, match={})",
+        stats.convert_audios, stats.expected_audios, stats.matches_expected
+    );
+
+    let out_dir = mod_root
+        .join("Content")
+        .join("Dev")
+        .join("ObvData")
+        .join("Data");
+    println!(
+        "[BSA] Streaming {} Remaster BSAs (backup={using_backup}) -> {}",
+        remaster_paths.len(),
+        out_dir.display()
+    );
+
+    for src_path in &remaster_paths {
+        let name = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let dst_path = out_dir.join(name);
+        let src = bsa::Reader::open(src_path)
+            .map_err(|e| format!("open remaster BSA {}: {e}", src_path.display()))?;
+        let ps = bsa::patch_copy(
+            &src,
+            &dst_path,
+            Some(|e: &bsa::Entry| -> Result<Option<Vec<u8>>, String> {
+                let Some(m) = eng.match_remaster_voice(&e.path, &orig_index) else {
+                    return Ok(None);
+                };
+                if m.is_custom {
+                    let data = fs::read(custom_dir.join(&m.custom_path))
+                        .map_err(|err| format!("read custom {}: {err}", m.custom_path))?;
+                    return Ok(Some(data));
+                }
+                orig_set.read_file(&m.archive_path)
+            }),
+        )
+        .map_err(|e| format!("patch BSA {name}: {e}"))?;
+
+        println!(
+            "  {:<32} total={:5} replaced={:5} copied={:5} dedup={:5} saved={:.1}MB bytes={}",
+            name,
+            ps.total_files,
+            ps.replaced_files,
+            ps.copied_raw_files,
+            ps.dedup_files,
+            (ps.bytes_saved as f64) / (1024.0 * 1024.0),
+            ps.bytes_written
+        );
+    }
+    println!("[BSA] Done in {:?}", t0.elapsed());
+    Ok(())
+}
+
+struct EncodeJob {
+    audio_name: String,
+    is_file: bool,
+    file_path: PathBuf,
+    is_custom: bool,
+    custom_path: String,
+    archive_path: String,
+    targets: Vec<ResolvedBnk>,
+}
+
+struct ResolvedBnk {
+    out_path: String,
+    pak_key: String,
+    is_video: bool,
+}
+
+struct PreparedBnk {
+    out_path: String,
+    wem_out_path: String,
+    data: Vec<u8>,
+}
+
+struct EncodedResult {
+    audio_name: String,
+    wem_data: Vec<u8>,
+    bnks: Vec<PreparedBnk>,
+    err: Option<String>,
+}
+
+fn run_phase_pak(
+    cfg: &Config,
+    eng: &mapping::Engine,
+    mod_root: &Path,
+    workers: usize,
+    encoder_mode: &str,
+    complexity: i32,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let workers = workers.max(1);
+
+    let orig_res = cfg.resolve_original_bsas()?;
+    let pak_path = cfg.find_obre_pak()?;
+    let (enc, enc_label) = create_encoder(cfg, encoder_mode, complexity)?;
+
+    let mut orig_paths = orig_res.base.clone();
+    orig_paths.extend(orig_res.optional_dlc.clone());
+    let orig_set = bsa::ArchiveSet::open_set(&orig_paths)?;
+
+    let custom_dir = cfg.custom_dir();
+    let orig_index = eng.build_original_index(
+        &orig_set.all_paths(),
+        orig_res.has_optional_dlc,
+        Some(|rel: &str| custom_dir.join(rel).is_file()),
+    );
+
+    let game_pak = pak::Reader::open(&pak_path)
+        .map_err(|e| format!("open game pak {}: {e}", pak_path.display()))?;
+
+    let resolve_bnk = |rel_path: &str| -> Option<String> {
+        for candidate in [rel_path.to_string(), format!("OblivionRemastered/{rel_path}")] {
+            let key = candidate.to_lowercase();
+            if game_pak.entries.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        None
+    };
+
+    let mut jobs: Vec<EncodeJob> = Vec::new();
+
+    // 1. Intro & Outro videos (BIK)
+    for (rel_vid, name) in [
+        ("OblivionIntro.bik", "scripted_intro_play.bik"),
+        ("OblivionOutro.bik", "scripted_outro_play.bik"),
+    ] {
+        let src = cfg.dir_original.join("Video").join(rel_vid);
+        if !src.is_file() {
+            continue;
+        }
+        let mut rts = Vec::new();
+        for c in bnk::expand_targets(name) {
+            if let Some(pk) = resolve_bnk(&c.primary_path) {
+                rts.push(ResolvedBnk {
+                    out_path: c.primary_path,
+                    pak_key: pk,
+                    is_video: true,
+                });
+            }
+        }
+        if !rts.is_empty() {
+            jobs.push(EncodeJob {
+                audio_name: name.to_string(),
+                is_file: true,
+                file_path: src,
+                is_custom: false,
+                custom_path: String::new(),
+                archive_path: String::new(),
+                targets: rts,
+            });
+        }
+    }
+
+    // 2. German voice MP3s from original BSAs / custom overrides (sorted for determinism)
+    let mut sorted_entries: Vec<&mapping::OriginalEntry> = orig_index.values().collect();
+    sorted_entries.sort_by(|a, b| a.renamed_path.cmp(&b.renamed_path));
+
+    for entry in sorted_entries {
+        if entry.convert_name.is_empty() {
+            continue;
+        }
+        let mut rts = Vec::new();
+        for c in bnk::expand_targets(&entry.convert_name) {
+            if let Some(pk) = resolve_bnk(&c.primary_path) {
+                rts.push(ResolvedBnk {
+                    out_path: c.primary_path,
+                    pak_key: pk,
+                    is_video: c.is_video,
+                });
+                continue;
+            }
+            if !c.fallback_path.is_empty() {
+                if let Some(pk) = resolve_bnk(&c.fallback_path) {
+                    rts.push(ResolvedBnk {
+                        out_path: c.fallback_path,
+                        pak_key: pk,
+                        is_video: c.is_video,
+                    });
+                }
+            }
+        }
+        if rts.is_empty() {
+            continue;
+        }
+        jobs.push(EncodeJob {
+            audio_name: entry.convert_name.clone(),
+            is_file: false,
+            file_path: PathBuf::new(),
+            is_custom: entry.is_custom,
+            custom_path: entry.custom_path.clone(),
+            archive_path: entry.archive_path.clone(),
+            targets: rts,
+        });
+    }
+
+    let total = jobs.len();
+    println!(
+        "[PAK] Prepared {total} audio encode jobs ({workers} workers, backend={enc_label}, bitrate={}, gain={} dB)",
+        cfg.opus_bitrate, cfg.opus_gain_db
+    );
+
+    let out_pak_path = mod_root
+        .join("Content")
+        .join("Paks")
+        .join("~mods")
+        .join(format!(
+            "german-voices-oblivion-remastered-voxmeld_{}_P.pak",
+            cfg.version
+        ));
+    let mut pw = pak::Writer::create(&out_pak_path, "../../../OblivionRemastered")
+        .map_err(|e| format!("create output pak: {e}"))?;
+
+    let (job_tx, job_rx) = bounded::<EncodeJob>(workers * 2);
+    let (res_tx, res_rx) = bounded::<EncodedResult>(workers * 2);
+
+    let done_audios = AtomicUsize::new(0);
+    let mut written_bnks = 0usize;
+    let mut written_wems = 0usize;
+    let mut skipped_wems = 0usize;
+    let mut encode_errs = 0usize;
+    let mut written_media: HashSet<String> = HashSet::new();
+
+    let orig_set_ref = &orig_set;
+    let game_pak_ref = &game_pak;
+    let custom_dir_ref = &custom_dir;
+
+    let write_res: Result<(), String> = std::thread::scope(|s| {
+        for _ in 0..workers {
+            let rx = job_rx.clone();
+            let tx = res_tx.clone();
+            let enc_c = Arc::clone(&enc);
+            s.spawn(move || {
+                while let Ok(j) = rx.recv() {
+                    let wem_res = if j.is_file {
+                        enc_c.encode_file(&j.file_path)
+                    } else if j.is_custom {
+                        fs::read(custom_dir_ref.join(&j.custom_path))
+                            .map_err(|e| format!("read custom {}: {e}", j.custom_path))
+                            .and_then(|mp3| enc_c.encode_bytes(&mp3))
+                    } else {
+                        match orig_set_ref.read_file(&j.archive_path) {
+                            Ok(Some(mp3)) => enc_c.encode_bytes(&mp3),
+                            Ok(None) => Err(format!("missing archive entry {}", j.archive_path)),
+                            Err(e) => Err(e),
+                        }
+                    };
+
+                    let res = match wem_res {
+                        Err(e) => EncodedResult {
+                            audio_name: j.audio_name,
+                            wem_data: Vec::new(),
+                            bnks: Vec::new(),
+                            err: Some(e),
+                        },
+                        Ok(wem_data) => {
+                            let mut bnks = Vec::with_capacity(j.targets.len());
+                            let mut target_err = None;
+                            for rt in &j.targets {
+                                let entry = &game_pak_ref.entries[&rt.pak_key];
+                                match game_pak_ref.read_entry(entry) {
+                                    Err(e) => {
+                                        target_err =
+                                            Some(format!("read bnk {}: {e}", rt.out_path));
+                                        break;
+                                    }
+                                    Ok(raw_bnk) => {
+                                        if let Ok((patched_bnk, media_id)) =
+                                            bnk::patch(&raw_bnk, wem_data.len() as u32)
+                                        {
+                                            bnks.push(PreparedBnk {
+                                                out_path: rt.out_path.clone(),
+                                                wem_out_path: bnk::media_out_path(
+                                                    media_id,
+                                                    rt.is_video,
+                                                ),
+                                                data: patched_bnk,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            EncodedResult {
+                                audio_name: j.audio_name,
+                                wem_data,
+                                bnks,
+                                err: target_err,
+                            }
+                        }
+                    };
+                    if tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(job_rx);
+        drop(res_tx);
+
+        s.spawn(move || {
+            for j in jobs {
+                if job_tx.send(j).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut last_print = Instant::now();
+        while let Ok(r) = res_rx.recv() {
+            let n = done_audios.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(err) = r.err {
+                encode_errs += 1;
+                println!("\nWARN: encode {}: {err}", r.audio_name);
+                continue;
+            }
+            for pb in r.bnks {
+                pw.write_file(&pb.out_path, &pb.data)
+                    .map_err(|e| format!("write bnk {}: {e}", pb.out_path))?;
+                let wem_key = pb.wem_out_path.to_lowercase();
+                if written_media.insert(wem_key) {
+                    pw.write_file(&pb.wem_out_path, &r.wem_data)
+                        .map_err(|e| format!("write wem {}: {e}", pb.wem_out_path))?;
+                    written_wems += 1;
+                } else {
+                    skipped_wems += 1;
+                }
+                written_bnks += 1;
+            }
+            if last_print.elapsed() >= Duration::from_secs(2) || n == total {
+                print!(
+                    "\r[PAK] {n}/{total} audio files | {written_bnks} BNKs | {written_wems} WEMs ({skipped_wems} dedup) | {encode_errs} errors | {:?}",
+                    t0.elapsed()
+                );
+                let _ = io::stdout().flush();
+                last_print = Instant::now();
+            }
+        }
+        println!();
+        Ok(())
+    });
+
+    write_res?;
+    pw.close().map_err(|e| format!("finalize pak: {e}"))?;
+    println!(
+        "[PAK] Wrote {} (bnks={written_bnks} wems={written_wems} dedup={skipped_wems} entries={} errors={encode_errs} elapsed={:?})",
+        out_pak_path.display(),
+        pw.entry_count(),
+        t0.elapsed()
+    );
+    Ok(())
+}
+
+fn run_phase_verify(pak_path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let r = pak::Reader::open(pak_path)?;
+
+    let mut checked = 0usize;
+    let mut missing = 0usize;
+    let mut size_mismatch = 0usize;
+
+    for e in r.entries.values() {
+        if !e.path.to_lowercase().ends_with(".bnk") {
+            continue;
+        }
+        let data = r
+            .read_entry(e)
+            .map_err(|err| format!("read {}: {err}", e.path))?;
+        let (_, media_id, file_size) = bnk::read_reference(&data)
+            .map_err(|err| format!("parse {}: {err}", e.path))?;
+        let is_video = !e.path.to_lowercase().contains("/english(us)/");
+        let wem_key = bnk::media_out_path(media_id, is_video).to_lowercase();
+        checked += 1;
+        match r.entries.get(&wem_key) {
+            None => missing += 1,
+            Some(wem_entry) => {
+                if u64::from(file_size) != wem_entry.uncompressed_size {
+                    size_mismatch += 1;
+                }
+            }
+        }
+    }
+
+    println!(
+        "[VERIFY] {}: checked={checked} missing={missing} sizeMismatch={size_mismatch} ({:?})",
+        pak_path.display(),
+        t0.elapsed()
+    );
+    if missing > 0 || size_mismatch > 0 {
+        return Err(format!(
+            "verification failed: missing={missing} sizeMismatch={size_mismatch}"
+        ));
+    }
+    Ok(())
+}
+
+fn run_phase_diff_bsa(baseline_dir: &Path, new_dir: &Path) -> Result<(), String> {
+    let mut total_diff = 0usize;
+    for name in config::BASE_BSA_NAMES
+        .iter()
+        .chain(config::OPTIONAL_DLC_BSA_NAMES.iter())
+    {
+        let bp = baseline_dir.join(name);
+        let np = new_dir.join(name);
+        if !bp.exists() {
+            continue;
+        }
+        let br = bsa::Reader::open(&bp).map_err(|e| format!("open baseline {name}: {e}"))?;
+        let nr = bsa::Reader::open(&np).map_err(|e| format!("open new {name}: {e}"))?;
+        let bm: HashMap<String, String> = br.hash_manifest()?;
+        let nm: HashMap<String, String> = nr.hash_manifest()?;
+
+        let mut diff = 0usize;
+        for (k, bv) in &bm {
+            match nm.get(k) {
+                Some(nv) if nv == bv => {}
+                other => {
+                    if diff < 10 {
+                        println!(
+                            "    DIFF {k}: baseline={bv} new={}",
+                            other.map(String::as_str).unwrap_or("")
+                        );
+                    }
+                    diff += 1;
+                }
+            }
+        }
+        for k in nm.keys() {
+            if !bm.contains_key(k) {
+                if diff < 10 {
+                    println!("    EXTRA {k}");
+                }
+                diff += 1;
+            }
+        }
+        total_diff += diff;
+        println!("  {:<32} entries={:5} diffs={diff}", name, bm.len());
+    }
+    if total_diff > 0 {
+        return Err(format!(
+            "BSA manifest diff found {total_diff} differing entries"
+        ));
+    }
+    println!("[DIFF-BSA] 100% byte-identical SHA-256 manifests across all BSAs!");
+    Ok(())
+}

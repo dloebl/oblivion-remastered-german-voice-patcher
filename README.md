@@ -45,7 +45,7 @@ Additional path overrides: `-backup <dir>`, `-ignore-mismatch`, `-pak <file>`, `
 # Open Source credits
 The following open source software is used by this project. A big thank you to the original authors!
 - FFmpeg: https://github.com/FFmpeg/FFmpeg
-- ooz (reference for the pure-Go Oodle Kraken decompressor): https://github.com/powzix/ooz
+- ooz (reference for the pure-Rust Oodle Kraken decompressor): https://github.com/powzix/ooz
 - BSArch (used for archive verification tests): https://github.com/TES5Edit/TES5Edit/tree/dev/Tools/BSArchive
 
 The following tools also have been very useful during development of this mod:
