@@ -592,6 +592,27 @@ fn run_phase_pak(
         });
     }
 
+    // Longest-Job-First scheduling: video files (BIK) first, then largest MP3s first
+    // (tie-broken alphabetically by audio_name for determinism). Eliminates end-of-queue tail latency.
+    jobs.sort_by(|a, b| {
+        b.is_file
+            .cmp(&a.is_file)
+            .then_with(|| {
+                let sa = if a.is_file || a.is_custom {
+                    u32::MAX
+                } else {
+                    orig_set.file_size(&a.archive_path)
+                };
+                let sb = if b.is_file || b.is_custom {
+                    u32::MAX
+                } else {
+                    orig_set.file_size(&b.archive_path)
+                };
+                sb.cmp(&sa)
+            })
+            .then_with(|| a.audio_name.cmp(&b.audio_name))
+    });
+
     let total = jobs.len();
     println!(
         "[PAK] Prepared {total} audio encode jobs ({workers} workers, backend={enc_label}, bitrate={}, gain={} dB)",

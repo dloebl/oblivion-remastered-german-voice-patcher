@@ -635,6 +635,15 @@ impl ArchiveSet {
         out
     }
 
+    pub fn file_size(&self, norm_path: &str) -> u32 {
+        let key = norm_path.replace('\\', "/").to_lowercase();
+        let Some(&idx) = self.index.get(&key) else {
+            return 0;
+        };
+        let r = &self.readers[idx];
+        r.by_path.get(&key).map(|e| e.data_size()).unwrap_or(0)
+    }
+
     pub fn read_file(&self, norm_path: &str) -> Result<Option<Vec<u8>>, String> {
         let key = norm_path.replace('\\', "/").to_lowercase();
         let Some(&idx) = self.index.get(&key) else {

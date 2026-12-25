@@ -120,7 +120,7 @@ pub fn encode_pulses(iy: &[i32], enc: &mut EcEnc) {
 }
 
 /// Greedy PVQ search (`alg_quant`, RFC 6716 §4.3.4.1, `spread = SPREAD_NONE`)
-/// with zero heap allocations and pre-scaled float `2*iy + 1` array.
+/// with zero heap allocations and linear L1-cache-friendly scan.
 pub fn alg_quant(x: &mut [f32], k: usize, enc: &mut EcEnc) {
     let n = x.len();
     if k == 0 || n == 0 {
