@@ -5,10 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
-use sha2::{Digest, Sha256};
+use crate::crypto::{blake3_digest, hex_lower, sha256_digest};
+use crate::zlib::{compress_zlib, decompress_zlib};
 
 pub use hash::{hash_file, hash_folder};
 
@@ -148,7 +146,7 @@ impl Reader {
                 let data = self
                     .read_entry(e)
                     .map_err(|err| format!("hash {}: {err}", e.path))?;
-                let sum = Sha256::digest(&data);
+                let sum = sha256_digest(&data);
                 manifest.insert(e.path.clone(), hex_lower(&sum));
             }
         }
@@ -353,10 +351,13 @@ pub fn decode_entry_data(raw: &[u8], archive_flags: u32, raw_size: u32) -> Resul
         return Err("compressed entry missing 4-byte uncompressed size".to_string());
     }
     let uncompressed_size = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-    let mut zr = ZlibDecoder::new(&raw[4..]);
-    let mut out = vec![0u8; uncompressed_size];
-    zr.read_exact(&mut out)
-        .map_err(|e| format!("zlib read: {e}"))?;
+    let out = decompress_zlib(&raw[4..]).map_err(|e| format!("zlib read: {e}"))?;
+    if out.len() != uncompressed_size {
+        return Err(format!(
+            "zlib uncompressed size mismatch: got {}, want {uncompressed_size}",
+            out.len()
+        ));
+    }
     Ok(out)
 }
 
@@ -366,11 +367,11 @@ pub fn encode_entry_data(
     compressed: bool,
 ) -> Result<(Vec<u8>, u32), String> {
     let encoded = if compressed {
-        let mut zbuf = Vec::with_capacity(payload.len() + 16);
+        let comp = compress_zlib(payload);
+        let mut zbuf = Vec::with_capacity(4 + comp.len());
         zbuf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        let mut zw = ZlibEncoder::new(zbuf, Compression::default());
-        zw.write_all(payload).map_err(|e| format!("zlib write: {e}"))?;
-        zw.finish().map_err(|e| format!("zlib finish: {e}"))?
+        zbuf.extend_from_slice(&comp);
+        zbuf
     } else {
         payload.to_vec()
     };
@@ -508,7 +509,7 @@ where
                     .map_err(|err| format!("encode {}: {err}", e.path))?;
 
                     let (off, rsz) = if encoded.len() <= MAX_DEDUP_SIZE {
-                        let sum: [u8; 32] = Sha256::digest(&encoded).into();
+                        let sum = blake3_digest(&encoded);
                         if let Some(loc) = seen.get(&sum).filter(|l| l.raw_size == raw_size) {
                             stats.dedup_files += 1;
                             stats.bytes_saved += encoded.len() as u64;
@@ -536,7 +537,7 @@ where
                         let mut raw = vec![0u8; n];
                         read_exact_at(&src.file, &mut raw, u64::from(e.offset))
                             .map_err(|err| format!("read raw {}: {err}", e.path))?;
-                        let sum: [u8; 32] = Sha256::digest(&raw).into();
+                        let sum = blake3_digest(&raw);
                         if let Some(loc) = seen.get(&sum).filter(|l| l.raw_size == e.raw_size) {
                             stats.dedup_files += 1;
                             stats.bytes_saved += n as u64;
@@ -644,16 +645,6 @@ impl ArchiveSet {
         let data = r.read_entry(e)?;
         Ok(Some(data))
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    s
 }
 
 #[cfg(test)]
@@ -768,12 +759,12 @@ mod tests {
     }
 
     fn sha_hex(b: &[u8]) -> String {
-        hex_lower(&Sha256::digest(b))
+        hex_lower(&sha256_digest(b))
     }
 
     #[test]
     fn test_round_trip_and_patch_copy() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::TempDir::new();
         let orig_mp3 = b"ORIGINAL-MP3-DATA-0123456789";
         let lip_data = b"LIP-SYNC-BYTES-ABCDEF";
         let german_mp3 = b"GERMAN-MP3-REPLACEMENT-PAYLOAD-9876543210-LONGER";
@@ -867,7 +858,7 @@ mod tests {
             return;
         }
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::TempDir::new();
         let src_path = tmp.path().join("src.bsa");
         let dst_path = tmp.path().join("patched.bsa");
         let unpack_dir = tmp.path().join("unpacked");

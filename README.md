@@ -20,9 +20,8 @@ Optional, configurable in `config\settings.txt` or via CLI flags:
 | --- | --- | --- | --- |
 | `OPUS_BITRATE` | `-bitrate` | `96k` | Opus target bitrate. Sources are 64 kbit/s mono MP3, so more bits only reduce generation loss (`64k` ≈ 3.9 GB, `96k` ≈ 6.1 GB, `128k` ≈ 7.6 GB) |
 | `OPUS_GAIN_DB` | `-gain` | `-4.6` | Level correction. German Oblivion runs ~+4.75 dB louder than the Remaster while BNK volumes match English levels. Set to `0` to keep original loudness |
-| — | `-complexity` | `3` | `libopus` complexity `0..10` (`3` = fast default, `10` = max analysis) |
 | — | `-workers` | CPU count | Number of parallel encoding workers |
-| — | `-encoder` | `libav` | Audio backend: `libav` (in-process, default) or `pipe` (requires `ffmpeg.exe` on `PATH`) |
+| — | `-encoder` | `native` | Built-in 100% Safe Rust audio pipeline (in-tree MP3/Bink/WAV decoders, polyphase resampler, RFC 6716 CELT Opus encoder — no FFmpeg or external DLLs required) |
 
 # Build and installation steps
 1. Run `Create-Mod.bat`
@@ -33,7 +32,6 @@ Optional, configurable in `config\settings.txt` or via CLI flags:
 
 ## Direct CLI usage (optional)
 ```powershell
-$env:PATH = "$PWD\tools\sound2wem\ffmpeg-master-latest-win64-gpl-shared\bin;$env:PATH"
 .\tools\voxmeld\patcher.exe -root . -phase all `
   -obre "D:\SteamLibrary\steamapps\common\Oblivion Remastered\OblivionRemastered\Content" `
   -orig "D:\SteamLibrary\steamapps\common\Oblivion\Data" `
@@ -43,9 +41,11 @@ Available phases: `check`, `bsa`, `wem`, `pak`, `all`, `verify`, `diff-bsa`.
 Additional path overrides: `-backup <dir>`, `-ignore-mismatch`, `-pak <file>`, `-baseline <dir>`.
 
 # Open Source credits
-The following open source software is used by this project. A big thank you to the original authors!
-- FFmpeg: https://github.com/FFmpeg/FFmpeg
-- ooz (reference for the pure-Rust Oodle Kraken decompressor): https://github.com/powzix/ooz
+The patcher is built in 100% Safe Rust (`#![forbid(unsafe_code)]`) with zero external dependencies. The following open source references were used for the in-tree implementations. A big thank you to the original authors!
+- RFC 6716 / Xiph.Org Opus (reference for the in-tree CELT Opus encoder): https://github.com/xiph/opus
+- minimp3 (CC0 reference for the in-tree MP3 decoder): https://github.com/lieff/minimp3
+- FFmpeg (reference for the in-tree Bink Audio decoder): https://github.com/FFmpeg/FFmpeg
+- ooz (reference for the in-tree Oodle Kraken decompressor): https://github.com/powzix/ooz
 - BSArch (used for archive verification tests): https://github.com/TES5Edit/TES5Edit/tree/dev/Tools/BSArchive
 
 The following tools also have been very useful during development of this mod:

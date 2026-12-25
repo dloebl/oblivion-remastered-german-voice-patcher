@@ -3,10 +3,10 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use flate2::read::ZlibDecoder;
-
 use crate::bsa::read_exact_at;
+use crate::crypto::sha1_digest;
 use crate::kraken;
+use crate::zlib::decompress_zlib;
 
 pub const MAGIC: u32 = 0x5A6F_12E1;
 pub const VERSION_V11: u32 = 11;
@@ -461,9 +461,7 @@ impl Reader {
                 remaining -= chunk.len() as u64;
                 out.extend_from_slice(&chunk);
             } else {
-                let mut zr = ZlibDecoder::new(comp.as_slice());
-                let mut chunk = Vec::new();
-                zr.read_to_end(&mut chunk)
+                let chunk = decompress_zlib(&comp)
                     .map_err(|err| format!("zlib decompress {} block {i}: {err}", e.path))?;
                 remaining -= chunk.len() as u64;
                 out.extend_from_slice(&chunk);
@@ -530,97 +528,9 @@ fn read_u64_cursor(r: &mut Cursor<&[u8]>) -> Result<u64, String> {
     Ok(u64::from_le_bytes(b))
 }
 
-/// Pure-Rust FIPS 180-4 SHA-1 (no extra crate required).
-pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-
-    let bit_len = (data.len() as u64) * 8;
-    let rem = data.len() % 64;
-    let pad_len = if rem < 56 { 56 - rem } else { 120 - rem };
-
-    let mut process_block = |block: &[u8; 64]| {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    };
-
-    let full_blocks = data.len() / 64;
-    for i in 0..full_blocks {
-        let block: &[u8; 64] = data[i * 64..(i + 1) * 64].try_into().unwrap();
-        process_block(block);
-    }
-
-    let mut tail = Vec::with_capacity(rem + pad_len + 8);
-    tail.extend_from_slice(&data[full_blocks * 64..]);
-    tail.push(0x80);
-    tail.resize(rem + pad_len, 0);
-    tail.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in tail.chunks_exact(64) {
-        let block: &[u8; 64] = chunk.try_into().unwrap();
-        process_block(block);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_sha1_vectors() {
-        // FIPS 180-4 "abc" -> a9993e364706816aba3e25717850c26c9cd0d89d
-        let got = sha1_digest(b"abc");
-        let want: [u8; 20] = [
-            0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
-            0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
-        ];
-        assert_eq!(got, want);
-    }
 
     #[test]
     fn test_path_hash_v11_matches_repak() {
@@ -630,7 +540,7 @@ mod tests {
 
     #[test]
     fn test_stream_write_and_read_round_trip() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::TempDir::new();
         let pak_path = tmp.path().join("test.pak");
 
         let files: [(&str, &[u8]); 3] = [

@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn test_find_obre_pak_and_bsas() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::TempDir::new();
         let obre_dir = tmp.path().join("obre");
         let orig_dir = tmp.path().join("orig");
         let backup_dir = tmp.path().join("backup");

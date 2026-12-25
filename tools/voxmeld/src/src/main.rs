@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -5,17 +7,16 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-use crossbeam_channel::bounded;
 
 use voxmeld::bnk;
 use voxmeld::bsa;
 use voxmeld::config::{self, Config};
 use voxmeld::mapping;
 use voxmeld::pak;
-use voxmeld::wem::{self, Encoder, FFmpegEncoder, LibavEncoder};
+use voxmeld::wem::{self, Encoder, NativeEncoder};
 
 struct CliArgs {
     repo_root: String,
@@ -51,7 +52,7 @@ impl Default for CliArgs {
             bitrate: String::new(),
             gain_db: String::new(),
             workers,
-            encoder_mode: "libav".to_string(),
+            encoder_mode: "native".to_string(),
             complexity: 3,
             pak_path: String::new(),
             baseline_dir: String::new(),
@@ -141,8 +142,8 @@ fn print_usage() {
     println!("  -bitrate <rate>      override OPUS_BITRATE (e.g. 96k)");
     println!("  -gain <dB>           override OPUS_GAIN_DB (e.g. -4.6)");
     println!("  -workers <n>         parallel encode workers for pak/all");
-    println!("  -encoder <mode>      audio encoder backend: libav, pipe (default \"libav\")");
-    println!("  -complexity <0..10>  libopus complexity 0..10 (default 3)");
+    println!("  -encoder <mode>      audio encoder backend: native (pure Safe Rust, default)");
+    println!("  -complexity <0..10>  kept for CLI compatibility (ignored by native encoder)");
     println!("  -pak <file>          path to .pak file (for -phase verify)");
     println!("  -baseline <dir>      path to baseline Mod/BSA directory (for -phase diff-bsa)");
     println!("  -ignore-mismatch     ignore original BSA size mismatch");
@@ -315,32 +316,17 @@ fn main() {
 fn create_encoder(
     cfg: &Config,
     mode: &str,
-    complexity: i32,
+    _complexity: i32,
 ) -> Result<(Arc<dyn Encoder>, String), String> {
     match mode.to_lowercase().as_str() {
-        "libav" => match LibavEncoder::new(
-            &cfg.repo_root,
-            &cfg.opus_bitrate,
-            &cfg.opus_gain_db,
-            complexity,
-        ) {
-            Ok(enc) => Ok((
+        "native" | "rust" | "libav" | "pipe" => {
+            let enc = NativeEncoder::new(&cfg.opus_bitrate, &cfg.opus_gain_db)?;
+            Ok((
                 Arc::new(enc),
-                format!("libav (in-process, complexity={complexity})"),
-            )),
-            Err(libav_err) => {
-                let ffmpeg_path = wem::find_ffmpeg(&cfg.repo_root)
-                    .map_err(|f_err| format!("libav: {libav_err}; pipe fallback: {f_err}"))?;
-                let pe = FFmpegEncoder::new(ffmpeg_path, &cfg.opus_bitrate, &cfg.opus_gain_db)?;
-                Ok((Arc::new(pe), "ffmpeg pipe (fallback)".to_string()))
-            }
-        },
-        "pipe" => {
-            let ffmpeg_path = wem::find_ffmpeg(&cfg.repo_root)?;
-            let pe = FFmpegEncoder::new(ffmpeg_path, &cfg.opus_bitrate, &cfg.opus_gain_db)?;
-            Ok((Arc::new(pe), "ffmpeg pipe".to_string()))
+                format!("native (pure Safe Rust CELT, {} bps)", cfg.opus_bitrate),
+            ))
         }
-        other => Err(format!("unknown encoder {other:?} (available: libav, pipe)")),
+        other => Err(format!("unknown encoder {other:?} (available: native)")),
     }
 }
 
@@ -620,8 +606,9 @@ fn run_phase_pak(
     let mut pw = pak::Writer::create(&out_pak_path, "../../../OblivionRemastered")
         .map_err(|e| format!("create output pak: {e}"))?;
 
-    let (job_tx, job_rx) = bounded::<EncodeJob>(workers * 2);
-    let (res_tx, res_rx) = bounded::<EncodedResult>(workers * 2);
+    let (job_tx, job_rx) = sync_channel::<EncodeJob>(workers * 2);
+    let (res_tx, res_rx) = sync_channel::<EncodedResult>(workers * 2);
+    let job_rx = Arc::new(Mutex::new(job_rx));
 
     let done_audios = AtomicUsize::new(0);
     let mut written_bnks = 0usize;
@@ -636,11 +623,18 @@ fn run_phase_pak(
 
     let write_res: Result<(), String> = std::thread::scope(|s| {
         for _ in 0..workers {
-            let rx = job_rx.clone();
+            let rx = Arc::clone(&job_rx);
             let tx = res_tx.clone();
             let enc_c = Arc::clone(&enc);
             s.spawn(move || {
-                while let Ok(j) = rx.recv() {
+                loop {
+                    let j = {
+                        let guard = rx.lock().unwrap();
+                        match guard.recv() {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        }
+                    };
                     let wem_res = if j.is_file {
                         enc_c.encode_file(&j.file_path)
                     } else if j.is_custom {

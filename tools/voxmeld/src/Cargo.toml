@@ -8,15 +8,10 @@ name = "patcher"
 path = "src/main.rs"
 
 [dependencies]
-crossbeam-channel = "0.5"
-flate2 = "1.1"
-sha2 = "0.10"
 
 [build-dependencies]
-cc = "1.11"
 
 [dev-dependencies]
-tempfile = "3"
 
 [profile.release]
 opt-level = 3

@@ -1,8 +1,6 @@
 pub mod encoder;
-pub mod libav;
 
-pub use encoder::{find_ffmpeg, Encoder, FFmpegEncoder};
-pub use libav::LibavEncoder;
+pub use encoder::{Encoder, NativeEncoder};
 
 pub const FORMAT_OPUS_WEM: u16 = 0x3041;
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -319,8 +317,6 @@ pub fn validate_wem(wem: &[u8]) -> Result<WemInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::process::Command;
 
     fn make_ogg_page(granule: u64, packet: &[u8], continued: bool) -> Vec<u8> {
         let mut segs = Vec::new();
@@ -399,55 +395,6 @@ mod tests {
         assert!(parse_ogg_opus(&trunc).unwrap_err().contains("pending"));
     }
 
-    #[test]
-    fn test_ffmpeg_streaming_encode_end_to_end() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..");
-        let Ok(ffmpeg_path) = find_ffmpeg(&repo_root) else {
-            return;
-        };
-
-        let gen_out = Command::new(&ffmpeg_path)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:duration=1",
-                "-ac",
-                "1",
-                "-ar",
-                "44100",
-                "-b:a",
-                "64k",
-                "-f",
-                "mp3",
-                "pipe:1",
-            ])
-            .output()
-            .unwrap();
-        assert!(gen_out.status.success());
-
-        let enc = FFmpegEncoder::new(ffmpeg_path, "96k", "-4.6").unwrap();
-        let wem_bytes = enc.encode_bytes(&gen_out.stdout).unwrap();
-        let info = validate_wem(&wem_bytes).unwrap();
-        assert_eq!(info.format_tag, FORMAT_OPUS_WEM);
-        assert_eq!(info.channels, 1);
-        assert_eq!(info.sample_rate, 48000);
-        assert!((45000..=52000).contains(&info.samples));
-        assert!((48..=55).contains(&info.packet_count));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp_mp3 = tmp.path().join("test.mp3");
-        std::fs::write(&tmp_mp3, &gen_out.stdout).unwrap();
-        let wem_file_bytes = enc.encode_file(&tmp_mp3).unwrap();
-        validate_wem(&wem_file_bytes).unwrap();
-    }
-
     fn make_sine_wav(freq_hz: f32, duration_secs: f32, sample_rate: u32) -> Vec<u8> {
         let num_samples = (duration_secs * (sample_rate as f32)) as usize;
         let data_bytes = (num_samples * 2) as u32;
@@ -456,13 +403,13 @@ mod tests {
         buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
         buf.extend_from_slice(b"WAVE");
         buf.extend_from_slice(b"fmt ");
-        buf.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
         buf.extend_from_slice(&sample_rate.to_le_bytes());
-        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
-        buf.extend_from_slice(&2u16.to_le_bytes()); // block align
-        buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
         buf.extend_from_slice(b"data");
         buf.extend_from_slice(&data_bytes.to_le_bytes());
         for i in 0..num_samples {
@@ -474,23 +421,18 @@ mod tests {
     }
 
     #[test]
-    fn test_libav_in_process_encoder() {
-        if !cfg!(windows) {
-            return;
-        }
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..");
+    fn test_native_encoder_wav_end_to_end() {
         let wav_bytes = make_sine_wav(440.0, 1.0, 44100);
-
-        let enc = LibavEncoder::new(&repo_root, "96k", "-4.6", 3).unwrap();
+        let enc = NativeEncoder::new("96k", "-4.6").unwrap();
         let wem_bytes = enc.encode_bytes(&wav_bytes).unwrap();
         let info = validate_wem(&wem_bytes).unwrap();
-        assert!((45000..=52000).contains(&info.samples));
-        assert!((48..=55).contains(&info.packet_count));
+        assert_eq!(info.format_tag, FORMAT_OPUS_WEM);
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.sample_rate, 48000);
+        assert!((47500..=48500).contains(&info.samples));
+        assert!((50..=52).contains(&info.packet_count));
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::TempDir::new();
         let tmp_wav = tmp.path().join("test.wav");
         std::fs::write(&tmp_wav, &wav_bytes).unwrap();
         let wem_file_bytes = enc.encode_file(&tmp_wav).unwrap();
