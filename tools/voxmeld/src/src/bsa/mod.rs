@@ -12,11 +12,13 @@ pub use hash::{hash_file, hash_folder};
 
 pub const MAGIC: &[u8; 4] = b"BSA\x00";
 pub const VERSION_TES4: u32 = 103;
+pub const VERSION_FO3: u32 = 104;
 pub const HEADER_SIZE: u32 = 36;
 
 pub const FLAG_INCLUDE_DIR_NAMES: u32 = 0x0001;
 pub const FLAG_INCLUDE_FILE_NAMES: u32 = 0x0002;
 pub const FLAG_COMPRESSED: u32 = 0x0004;
+pub const FLAG_RETAIN_STRINGS_STARTUP: u32 = 0x0080;
 pub const FLAG_EMBED_FILE_NAMES: u32 = 0x0100;
 
 pub const SIZE_TOGGLE_COMPRESS: u32 = 0x4000_0000;
@@ -126,7 +128,7 @@ impl Reader {
 
     pub fn read_entry(&self, e: &Entry) -> Result<Vec<u8>, String> {
         let raw = self.read_raw_entry(e)?;
-        decode_entry_data(&raw, self.header.archive_flags, e.raw_size)
+        decode_entry_data_versioned(&raw, self.header.version, self.header.archive_flags, e.raw_size)
     }
 
     pub fn paths(&self) -> Vec<String> {
@@ -171,9 +173,9 @@ fn parse_index_into_reader(mut f: File, path: &Path) -> Result<Reader, String> {
         total_file_name_length: u32::from_le_bytes(hdr_buf[28..32].try_into().unwrap()),
         file_flags: u32::from_le_bytes(hdr_buf[32..36].try_into().unwrap()),
     };
-    if hdr.version != VERSION_TES4 {
+    if hdr.version != VERSION_TES4 && hdr.version != VERSION_FO3 {
         return Err(format!(
-            "unsupported BSA version {} in {} (expected TES4={VERSION_TES4})",
+            "unsupported BSA version {} in {} (expected TES4={VERSION_TES4} or FO3/FNV={VERSION_FO3})",
             hdr.version,
             path.display()
         ));
@@ -340,18 +342,52 @@ fn split_null_strings(block: &[u8], expected: usize) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Splits a BSA v104 embedded filename BString (`[u8 len][len bytes]`) from the payload
+/// when `version >= VERSION_FO3` and `FLAG_EMBED_FILE_NAMES` is set.
+pub fn split_embedded_name(
+    raw: &[u8],
+    version: u32,
+    archive_flags: u32,
+) -> Result<(&[u8], &[u8]), String> {
+    if version < VERSION_FO3 || (archive_flags & FLAG_EMBED_FILE_NAMES) == 0 {
+        return Ok((&[], raw));
+    }
+    if raw.is_empty() {
+        return Err("embedded filename entry is empty".to_string());
+    }
+    let name_len = usize::from(raw[0]);
+    let split = 1 + name_len;
+    if split > raw.len() {
+        return Err(format!(
+            "embedded filename length {name_len} exceeds entry size {}",
+            raw.len()
+        ));
+    }
+    Ok((&raw[..split], &raw[split..]))
+}
+
 pub fn decode_entry_data(raw: &[u8], archive_flags: u32, raw_size: u32) -> Result<Vec<u8>, String> {
+    decode_entry_data_versioned(raw, VERSION_TES4, archive_flags, raw_size)
+}
+
+pub fn decode_entry_data_versioned(
+    raw: &[u8],
+    version: u32,
+    archive_flags: u32,
+    raw_size: u32,
+) -> Result<Vec<u8>, String> {
+    let (_embedded_name, body) = split_embedded_name(raw, version, archive_flags)?;
     let arch_comp = (archive_flags & FLAG_COMPRESSED) != 0;
     let toggled = (raw_size & SIZE_TOGGLE_COMPRESS) != 0;
     if arch_comp == toggled {
-        return Ok(raw.to_vec());
+        return Ok(body.to_vec());
     }
 
-    if raw.len() < 4 {
+    if body.len() < 4 {
         return Err("compressed entry missing 4-byte uncompressed size".to_string());
     }
-    let uncompressed_size = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-    let out = decompress_zlib(&raw[4..]).map_err(|e| format!("zlib read: {e}"))?;
+    let uncompressed_size = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    let out = decompress_zlib(&body[4..]).map_err(|e| format!("zlib read: {e}"))?;
     if out.len() != uncompressed_size {
         return Err(format!(
             "zlib uncompressed size mismatch: got {}, want {uncompressed_size}",
@@ -501,12 +537,32 @@ where
                 };
 
                 let (out_offset, out_raw_size) = if let Some(new_data) = replacement {
-                    let (encoded, raw_size) = encode_entry_data(
+                    let embed_prefix = if hdr.version >= VERSION_FO3
+                        && (hdr.archive_flags & FLAG_EMBED_FILE_NAMES) != 0
+                    {
+                        let orig_raw = src.read_raw_entry(e)?;
+                        let (prefix, _) = split_embedded_name(&orig_raw, hdr.version, hdr.archive_flags)?;
+                        prefix.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let (mut encoded, mut raw_size) = encode_entry_data(
                         &new_data,
                         hdr.archive_flags,
                         e.is_compressed(hdr.archive_flags),
                     )
                     .map_err(|err| format!("encode {}: {err}", e.path))?;
+                    if !embed_prefix.is_empty() {
+                        let mut combined = Vec::with_capacity(embed_prefix.len() + encoded.len());
+                        combined.extend_from_slice(&embed_prefix);
+                        combined.extend_from_slice(&encoded);
+                        if (combined.len() as u64) > u64::from(SIZE_MASK) {
+                            return Err(format!("entry too large: {} bytes", combined.len()));
+                        }
+                        let toggle = raw_size & SIZE_TOGGLE_COMPRESS;
+                        raw_size = (combined.len() as u32) | toggle;
+                        encoded = combined;
+                    }
 
                     let (off, rsz) = if encoded.len() <= MAX_DEDUP_SIZE {
                         let sum = blake3_digest(&encoded);
@@ -920,5 +976,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, new_mp3);
+    }
+
+    #[test]
+    fn test_bsa_v104_embedded_filename_and_patch_copy() {
+        let tmp = crate::testutil::TempDir::new();
+        let src_path = tmp.path().join("fo3_src.bsa");
+        let dst_path = tmp.path().join("fo3_dst.bsa");
+
+        let flags = FLAG_INCLUDE_DIR_NAMES
+            | FLAG_INCLUDE_FILE_NAMES
+            | FLAG_COMPRESSED
+            | FLAG_RETAIN_STRINGS_STARTUP
+            | FLAG_EMBED_FILE_NAMES;
+
+        let folder_name = r"sound\voice\fallout3.esm\maleadult01default";
+        let file_name = "test_00001000_1.ogg";
+        let embed_path = format!(r"{folder_name}\{file_name}");
+        let orig_ogg = b"OggS-ORIGINAL-FALLOUT3-VOICE-PAYLOAD-0123456789";
+        let new_ogg = b"OggS-REPLACED-FALLOUT3-VOICE-PAYLOAD-9876543210-LONGER";
+
+        let (comp_body, comp_raw_size) = encode_entry_data(orig_ogg, flags, true).unwrap();
+        let mut embedded = Vec::with_capacity(1 + embed_path.len() + comp_body.len());
+        embedded.push(embed_path.len() as u8);
+        embedded.extend_from_slice(embed_path.as_bytes());
+        embedded.extend_from_slice(&comp_body);
+        let raw_size = (embedded.len() as u32) | (comp_raw_size & SIZE_TOGGLE_COMPRESS);
+
+        let hdr = Header {
+            version: VERSION_FO3,
+            offset: HEADER_SIZE,
+            archive_flags: flags,
+            folder_count: 1,
+            file_count: 1,
+            total_folder_name_length: (folder_name.len() + 1) as u32,
+            total_file_name_length: (file_name.len() + 1) as u32,
+            file_flags: 0x0018,
+        };
+
+        let mut buf = Vec::new();
+        write_header(&mut buf, hdr).unwrap();
+        let folder_hash = hash_folder(folder_name);
+        let file_hash = hash_file(file_name);
+        let folder_rec_off = HEADER_SIZE + 16 + hdr.total_file_name_length;
+        buf.extend_from_slice(&folder_hash.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&folder_rec_off.to_le_bytes());
+
+        let data_offset = HEADER_SIZE
+            + 16
+            + 1
+            + (folder_name.len() as u32 + 1)
+            + 16
+            + hdr.total_file_name_length;
+        buf.push((folder_name.len() + 1) as u8);
+        buf.extend_from_slice(folder_name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&file_hash.to_le_bytes());
+        buf.extend_from_slice(&raw_size.to_le_bytes());
+        buf.extend_from_slice(&data_offset.to_le_bytes());
+
+        buf.extend_from_slice(file_name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&embedded);
+        fs::write(&src_path, buf).unwrap();
+
+        let r = Reader::open(&src_path).unwrap();
+        assert_eq!(r.header.version, VERSION_FO3);
+        let key = "sound/voice/fallout3.esm/maleadult01default/test_00001000_1.ogg";
+        let got = r.read_entry(&r.by_path[key]).unwrap();
+        assert_eq!(got, orig_ogg);
+
+        let stats = patch_copy(
+            &r,
+            &dst_path,
+            Some(|e: &Entry| {
+                if e.path == key {
+                    Ok(Some(new_ogg.to_vec()))
+                } else {
+                    Ok(None)
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(stats.replaced_files, 1);
+
+        let r2 = Reader::open(&dst_path).unwrap();
+        let entry2 = &r2.by_path[key];
+        let raw2 = r2.read_raw_entry(entry2).unwrap();
+        let (prefix2, _) = split_embedded_name(&raw2, r2.header.version, r2.header.archive_flags).unwrap();
+        assert_eq!(&prefix2[1..], embed_path.as_bytes());
+        assert_eq!(r2.read_entry(entry2).unwrap(), new_ogg);
     }
 }

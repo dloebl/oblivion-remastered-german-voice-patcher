@@ -68,6 +68,8 @@ fn parse_bitrate(s: &str) -> Result<u32, String> {
 fn decode_auto(input: &[u8]) -> Result<audio::DecodedAudio, String> {
     if input.len() >= 4 && &input[0..3] == b"BIK" {
         audio::bink::decode_bink_audio(input)
+    } else if input.len() >= 4 && &input[0..4] == b"OggS" {
+        audio::ogg::decode_ogg(input)
     } else if input.len() >= 12 && &input[0..4] == b"RIFF" && &input[8..12] == b"WAVE" {
         audio::wav::decode_wav(input)
     } else {

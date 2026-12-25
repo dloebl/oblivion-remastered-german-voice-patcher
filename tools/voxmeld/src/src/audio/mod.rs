@@ -1,5 +1,6 @@
 pub mod bink;
 pub mod mp3;
+pub mod ogg;
 pub mod opus;
 pub mod resample;
 pub mod wav;
