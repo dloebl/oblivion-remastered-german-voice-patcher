@@ -15,6 +15,7 @@ use voxmeld::bnk;
 use voxmeld::bsa;
 use voxmeld::config::{self, Config};
 use voxmeld::crypto::sha1_digest;
+use voxmeld::facial;
 use voxmeld::mapping;
 use voxmeld::pak;
 use voxmeld::wem::{self, Encoder, NativeEncoder};
@@ -35,6 +36,7 @@ struct CliArgs {
     pak_path: String,
     baseline_dir: String,
     ignore_mismatch: bool,
+    no_facial: bool,
 }
 
 impl Default for CliArgs {
@@ -58,6 +60,7 @@ impl Default for CliArgs {
             pak_path: String::new(),
             baseline_dir: String::new(),
             ignore_mismatch: false,
+            no_facial: false,
         }
     }
 }
@@ -124,6 +127,13 @@ fn parse_args() -> Result<CliArgs, String> {
                     cfg.ignore_mismatch = true;
                 }
             }
+            "no-facial" => {
+                if let Some(v) = inline_val {
+                    cfg.no_facial = v.eq_ignore_ascii_case("true") || v == "1";
+                } else {
+                    cfg.no_facial = true;
+                }
+            }
             other => return Err(format!("unknown flag: -{other}")),
         }
         i += 1;
@@ -134,7 +144,7 @@ fn parse_args() -> Result<CliArgs, String> {
 fn print_usage() {
     println!("Usage: patcher [flags]");
     println!("  -root <path>         path to patcher repository root (default \".\")");
-    println!("  -phase <phase>       check, bsa, wem, pak, all, verify, diff-bsa (default \"check\")");
+    println!("  -phase <phase>       check, bsa, wem, pak, facial, all, verify, diff-bsa (default \"check\")");
     println!("  -in <file>           input audio/video file (for -phase wem)");
     println!("  -out <path>          output file (for -phase wem) or Mod output directory");
     println!("  -obre <dir>          override DIRECTORY_OBRE");
@@ -148,6 +158,7 @@ fn print_usage() {
     println!("  -pak <file>          path to .pak file (for -phase verify)");
     println!("  -baseline <dir>      path to baseline Mod/BSA directory (for -phase diff-bsa)");
     println!("  -ignore-mismatch     ignore original BSA size mismatch");
+    println!("  -no-facial           skip facial animation generation during -phase all");
 }
 
 fn main() {
@@ -197,6 +208,7 @@ fn main() {
             println!("  Opus bitrate:    {}", cfg.opus_bitrate);
             println!("  Opus gain (dB):  {}", cfg.opus_gain_db);
             println!("  Ignore mismatch: {}", cfg.ignore_mismatch);
+            println!("  Generate facial: {}", cfg.generate_facial && !cli.no_facial);
             println!(
                 "  Expected audios: {} (with DLC: {})",
                 cfg.amounts.expected_amount_audios, cfg.amounts.expected_amount_audios_with_dlc
@@ -244,6 +256,12 @@ fn main() {
                 process::exit(1);
             }
         }
+        "facial" => {
+            if let Err(e) = facial::run_phase_facial(&cfg, &eng, &mod_root, cli.workers) {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        }
         "all" => {
             let (bsa_res, pak_res) = std::thread::scope(|s| {
                 let bsa_handle = s.spawn(|| run_phase_bsa(&cfg, &eng, &mod_root));
@@ -269,6 +287,12 @@ fn main() {
             if let Err(e) = pak_res {
                 eprintln!("ERROR: PAK phase failed: {e}");
                 process::exit(1);
+            }
+            if cfg.generate_facial && !cli.no_facial {
+                if let Err(e) = facial::run_phase_facial(&cfg, &eng, &mod_root, cli.workers) {
+                    eprintln!("ERROR: FACIAL phase failed: {e}");
+                    process::exit(1);
+                }
             }
             println!("\nALL DONE in {:?}", start.elapsed());
         }
@@ -307,7 +331,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "ERROR: unknown phase {other:?} (available: check, bsa, wem, pak, all, verify, diff-bsa)"
+                "ERROR: unknown phase {other:?} (available: check, bsa, wem, pak, facial, all, verify, diff-bsa)"
             );
             process::exit(2);
         }

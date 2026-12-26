@@ -41,3 +41,16 @@ impl DecodedAudio {
         out
     }
 }
+
+/// Auto-detects container format (BIK, Ogg, WAV, or MP3) and decodes to floating-point PCM.
+pub fn decode_auto(input: &[u8]) -> Result<DecodedAudio, String> {
+    if input.len() >= 4 && &input[0..3] == b"BIK" {
+        bink::decode_bink_audio(input)
+    } else if input.len() >= 4 && &input[0..4] == b"OggS" {
+        ogg::decode_ogg(input)
+    } else if input.len() >= 12 && &input[0..4] == b"RIFF" && &input[8..12] == b"WAVE" {
+        wav::decode_wav(input)
+    } else {
+        mp3::decode_mp3(input)
+    }
+}

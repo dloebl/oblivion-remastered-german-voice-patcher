@@ -1,0 +1,388 @@
+//! End-to-end facial animation generator (`-phase facial`):
+//! reads vanilla target paths and `SKEL_HumanoidHeadRig` schema from
+//! `OblivionRemastered-Windows.utoc/.ucas`, converts original `.lip` files
+//! (with PCM-RMS fallback for lines without `.lip`) into MetaHuman FACS curves,
+//! serializes UE 5.3 Zen `UAnimSequence` `.uasset` chunks, and packs them into
+//! a Zlib-compressed IoStore container (`.utoc` v5 + `.ucas` + 339-byte `.pak` stub).
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::audio;
+use crate::bsa;
+use crate::config::Config;
+use crate::facs;
+use crate::iostore::{
+    self, IoStoreWriter, VanillaFacialEntry, FACIAL_MOUNT_POINT,
+};
+use crate::lip;
+use crate::mapping::{self, OriginalEntry};
+use crate::zen_anim::ZenAnimTemplate;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SourceKey {
+    Lip(String),
+    AudioArchive(String),
+    CustomFile(String),
+}
+
+struct FacialJob {
+    source: SourceKey,
+    targets: Vec<VanillaFacialEntry>,
+}
+
+struct CompressedPackage {
+    rel_path: String,
+    package_id: u64,
+    uncomp_len: u64,
+    chunk_hash: [u8; 20],
+    blocks: Vec<(Vec<u8>, u32, u8)>,
+}
+
+/// Normalizes a UE5 facial directory race folder (e.g. `HighElf`, `DarkSeducer`)
+/// to the space-separated lowercase race name used in `raceAlternatives.txt`.
+fn normalize_facial_race(race: &str) -> String {
+    match race.to_ascii_lowercase().as_str() {
+        "highelf" => "high elf".to_string(),
+        "woodelf" => "wood elf".to_string(),
+        "darkelf" => "dark elf".to_string(),
+        "darkseducer" => "dark seducer".to_string(),
+        "goldensaint" => "golden saint".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Resolves a `VanillaFacialEntry` (e.g. `Generic/Nord/F/A_generic_hello_0003aaa9_1.uasset`,
+/// `Generic/Imperial/F/beggar/A_imperial_f_beggar_crime_greeting_0002a36c_1.uasset`,
+/// or `Martin/altvoice/A_martin_altvoice_mq01_...uasset`) to a localized `OriginalEntry`.
+fn match_facial_entry<'a>(
+    entry: &VanillaFacialEntry,
+    eng: &mapping::Engine,
+    by_race_gender_stem: &'a HashMap<(String, String, String), &'a OriginalEntry>,
+    by_gender_stem: &'a HashMap<(String, String), &'a OriginalEntry>,
+    by_stem: &'a HashMap<String, &'a OriginalEntry>,
+) -> Option<&'a OriginalEntry> {
+    let raw_stem = entry.asset_name.to_ascii_lowercase();
+    let stem = raw_stem.strip_prefix("a_").unwrap_or(&raw_stem);
+    let clean_stem = if let Some((_, rest)) = stem.split_once("_beggar_") {
+        rest.to_string()
+    } else if let Some((_, rest)) = stem.split_once("_altvoice_") {
+        rest.to_string()
+    } else {
+        stem.to_string()
+    };
+
+    let parts: Vec<&str> = entry.rel_path.split('/').collect();
+    if (parts.len() == 4 || parts.len() == 5) && parts[0].eq_ignore_ascii_case("generic") {
+        let race_norm = normalize_facial_race(parts[1]);
+        let orig_race = eng
+            .race_alternatives
+            .get(&race_norm)
+            .cloned()
+            .unwrap_or_else(|| race_norm.replace(' ', "_"));
+        let gender = parts[2].to_ascii_lowercase();
+
+        if let Some(&hit) = by_race_gender_stem.get(&(orig_race, gender.clone(), clean_stem.clone()))
+        {
+            return Some(hit);
+        }
+        if let Some(&hit) = by_gender_stem.get(&(gender, clean_stem.clone())) {
+            return Some(hit);
+        }
+    }
+
+    by_stem.get(&clean_stem).copied()
+}
+
+pub fn run_phase_facial(
+    cfg: &Config,
+    eng: &mapping::Engine,
+    mod_root: &Path,
+    workers: usize,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let workers = workers.max(1);
+
+    let utoc_path = cfg.dir_obre.join("Paks").join("OblivionRemastered-Windows.utoc");
+    let ucas_path = cfg.dir_obre.join("Paks").join("OblivionRemastered-Windows.ucas");
+    if !utoc_path.is_file() || !ucas_path.is_file() {
+        return Err(format!(
+            "vanilla IoStore not found at {} / {}",
+            utoc_path.display(),
+            ucas_path.display()
+        ));
+    }
+
+    println!("[FACIAL] Reading vanilla facial manifest from {}...", utoc_path.display());
+    let manifest = iostore::read_vanilla_facial_manifest(&utoc_path, &ucas_path)?;
+    let template = Arc::new(ZenAnimTemplate::from_vanilla_uasset(&manifest.sample_uasset)?);
+    println!(
+        "[FACIAL] Found {} vanilla facial targets ({} imported packages, live SkeletonGuid loaded) in {:?}",
+        manifest.entries.len(),
+        template.imported_package_ids.len(),
+        t0.elapsed()
+    );
+
+    let orig_res = cfg.resolve_original_bsas()?;
+    let mut orig_paths = orig_res.base.clone();
+    orig_paths.extend(orig_res.optional_dlc.clone());
+    let orig_set = Arc::new(bsa::ArchiveSet::open_set(&orig_paths)?);
+    let custom_dir = cfg.custom_dir();
+
+    let all_orig_paths = orig_set.all_paths();
+    let orig_index = eng.build_original_index(
+        &all_orig_paths,
+        orig_res.has_optional_dlc,
+        Some(|rel: &str| custom_dir.join(rel).is_file()),
+    );
+
+    // Map lowercased .lip archive path -> exact archive path inside orig_set.
+    let mut lip_archive_map: HashMap<String, String> = HashMap::new();
+    for p in &all_orig_paths {
+        let lower = mapping::normalize_path(p);
+        if lower.ends_with(".lip") {
+            lip_archive_map.insert(lower, p.clone());
+        }
+    }
+
+    // Build lookup indexes from orig_index for fast matching against vanilla facial paths.
+    let mut by_race_gender_stem: HashMap<(String, String, String), &OriginalEntry> =
+        HashMap::with_capacity(orig_index.len());
+    let mut by_gender_stem: HashMap<(String, String), &OriginalEntry> =
+        HashMap::with_capacity(orig_index.len());
+    let mut by_stem: HashMap<String, &OriginalEntry> = HashMap::with_capacity(orig_index.len());
+
+    for entry in orig_index.values() {
+        // renamed_path: sound/voice/<dlc>/<race>/<gender>/<file>.mp3
+        let parts: Vec<&str> = entry.renamed_path.split('/').collect();
+        if parts.len() != 6 {
+            continue;
+        }
+        let race = parts[3].to_string();
+        let gender = parts[4].to_string();
+        let stem = parts[5]
+            .strip_suffix(".mp3")
+            .unwrap_or(parts[5])
+            .to_string();
+        by_race_gender_stem
+            .entry((race, gender.clone(), stem.clone()))
+            .or_insert(entry);
+        by_gender_stem
+            .entry((gender, stem.clone()))
+            .or_insert(entry);
+        by_stem.entry(stem).or_insert(entry);
+    }
+
+    // Group matched vanilla facial entries by unique source (.lip or audio fallback).
+    let mut groups: HashMap<SourceKey, Vec<VanillaFacialEntry>> = HashMap::new();
+    let mut matched_lip = 0usize;
+    let mut matched_audio_fallback = 0usize;
+    let mut unmatched = 0usize;
+
+    for v in manifest.entries {
+        let Some(orig) = match_facial_entry(
+            &v,
+            eng,
+            &by_race_gender_stem,
+            &by_gender_stem,
+            &by_stem,
+        ) else {
+            unmatched += 1;
+            continue;
+        };
+
+        let key = if orig.is_custom {
+            matched_audio_fallback += 1;
+            SourceKey::CustomFile(orig.custom_path.clone())
+        } else {
+            let norm_mp3 = mapping::normalize_path(&orig.archive_path);
+            let lip_norm = if let Some(base) = norm_mp3.strip_suffix(".mp3") {
+                format!("{base}.lip")
+            } else {
+                String::new()
+            };
+            if let Some(lip_raw) = lip_archive_map.get(&lip_norm) {
+                matched_lip += 1;
+                SourceKey::Lip(lip_raw.clone())
+            } else {
+                matched_audio_fallback += 1;
+                SourceKey::AudioArchive(orig.archive_path.clone())
+            }
+        };
+        groups.entry(key).or_default().push(v);
+    }
+
+    let total_targets = matched_lip + matched_audio_fallback;
+    let jobs: Vec<FacialJob> = groups
+        .into_iter()
+        .map(|(source, targets)| FacialJob { source, targets })
+        .collect();
+    let total_jobs = jobs.len();
+
+    println!(
+        "[FACIAL] Matched {total_targets} targets ({matched_lip} .lip, {matched_audio_fallback} audio-fallback, {unmatched} unmatched) across {total_jobs} unique sources using {workers} workers..."
+    );
+
+    let container_name = format!(
+        "{}-facial-oblivion-remastered-voxmeld_{}_P",
+        cfg.language, cfg.version
+    );
+    let out_base = mod_root
+        .join("Content")
+        .join("Paks")
+        .join("~mods")
+        .join(&container_name);
+
+    let mut writer = IoStoreWriter::create(
+        &out_base,
+        &container_name,
+        FACIAL_MOUNT_POINT,
+        template.imported_package_ids.clone(),
+    )?;
+
+    let job_iter = Arc::new(Mutex::new(jobs.into_iter()));
+    let (tx, rx) = sync_channel::<Result<Vec<CompressedPackage>, String>>(workers * 2);
+    let done_targets = Arc::new(AtomicUsize::new(0));
+    let parse_errs = Arc::new(AtomicUsize::new(0));
+    let custom_dir_arc = Arc::new(custom_dir);
+
+    let write_res: Result<(), String> = std::thread::scope(|s| {
+        for _ in 0..workers {
+            let job_iter = Arc::clone(&job_iter);
+            let tx = tx.clone();
+            let orig_set = Arc::clone(&orig_set);
+            let template = Arc::clone(&template);
+            let parse_errs = Arc::clone(&parse_errs);
+            let custom_dir = Arc::clone(&custom_dir_arc);
+
+            s.spawn(move || {
+                loop {
+                    let job = {
+                        let mut guard = job_iter.lock().unwrap();
+                        guard.next()
+                    };
+                    let Some(job) = job else { break };
+
+                    let lip_data = match &job.source {
+                        SourceKey::Lip(path) => match orig_set.read_file(path) {
+                            Ok(Some(raw)) => match lip::parse_lip(&raw) {
+                                Ok(d) => d,
+                                Err(_) => {
+                                    parse_errs.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            },
+                            _ => {
+                                parse_errs.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        },
+                        SourceKey::AudioArchive(path) => match orig_set.read_file(path) {
+                            Ok(Some(raw)) => match audio::decode_auto(&raw) {
+                                Ok(dec) => {
+                                    let sr = dec.sample_rate;
+                                    let mono = dec.into_mono();
+                                    lip::fallback_from_pcm(&mono, sr)
+                                }
+                                Err(_) => {
+                                    parse_errs.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            },
+                            _ => {
+                                parse_errs.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        },
+                        SourceKey::CustomFile(rel) => match fs::read(custom_dir.join(rel)) {
+                            Ok(raw) => match audio::decode_auto(&raw) {
+                                Ok(dec) => {
+                                    let sr = dec.sample_rate;
+                                    let mono = dec.into_mono();
+                                    lip::fallback_from_pcm(&mono, sr)
+                                }
+                                Err(_) => {
+                                    parse_errs.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            },
+                            Err(_) => {
+                                parse_errs.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        },
+                    };
+
+                    let facs_anim = facs::map_lip_to_facs(&lip_data);
+                    let encoded = ZenAnimTemplate::encode_curves(&facs_anim);
+
+                    let mut batch = Vec::with_capacity(job.targets.len());
+                    for t in job.targets {
+                        let uasset = template.build_uasset(&t.package_path, &t.asset_name, &encoded);
+                        let uncomp_len = uasset.len() as u64;
+                        let chunk_hash = IoStoreWriter::chunk_hash_20(&uasset);
+                        let blocks = IoStoreWriter::compress_chunk_blocks(&uasset, false);
+                        batch.push(CompressedPackage {
+                            rel_path: t.rel_path,
+                            package_id: t.package_id,
+                            uncomp_len,
+                            chunk_hash,
+                            blocks,
+                        });
+                    }
+
+                    if tx.send(Ok(batch)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        let mut last_print = Instant::now();
+        for msg in rx {
+            let batch = msg?;
+            for pkg in batch {
+                writer.write_package_precompressed(
+                    pkg.rel_path,
+                    pkg.package_id,
+                    pkg.uncomp_len,
+                    pkg.chunk_hash,
+                    &pkg.blocks,
+                )?;
+                let n = done_targets.fetch_add(1, Ordering::Relaxed) + 1;
+                if last_print.elapsed() >= Duration::from_secs(2) || n == total_targets {
+                    print!(
+                        "\r[FACIAL] {n}/{total_targets} assets | {:.1} MB ucas | {} errors | {:?}",
+                        (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
+                        parse_errs.load(Ordering::Relaxed),
+                        t0.elapsed()
+                    );
+                    let _ = io::stdout().flush();
+                    last_print = Instant::now();
+                }
+            }
+        }
+        println!();
+        Ok(())
+    });
+
+    write_res?;
+    writer.close()?;
+
+    println!(
+        "[FACIAL] Wrote {}.{{utoc,ucas,pak}} ({} packages, {:.1} MB ucas, {} errors) in {:?}",
+        out_base.display(),
+        writer.package_count(),
+        (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
+        parse_errs.load(Ordering::Relaxed),
+        t0.elapsed()
+    );
+    Ok(())
+}
