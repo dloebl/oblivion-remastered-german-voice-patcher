@@ -494,10 +494,10 @@ impl IoStoreWriter {
         self.closed = true;
 
         // 1. Build and write FIoContainerHeader v3 (ChunkType 6) into .ucas.
-        let any_compressed = self.blocks.iter().any(|b| b.method != 0);
+        // UE 5.3 IoStore expects ChunkType 6 (ContainerHeader) to be uncompressed (method=0, ChunkMeta flag=0).
         let header_bytes = self.build_container_header();
         let header_hash = Self::chunk_hash_20(&header_bytes);
-        let header_blocks = Self::compress_chunk_blocks(&header_bytes, any_compressed);
+        let header_blocks = Self::compress_chunk_blocks(&header_bytes, false);
         let hdr_uncomp_off = self.uncomp_cursor;
         let mut hdr_compressed = false;
         for (bytes, uncomp_size, method) in &header_blocks {

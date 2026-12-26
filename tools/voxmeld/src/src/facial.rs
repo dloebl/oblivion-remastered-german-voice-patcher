@@ -327,7 +327,7 @@ pub fn run_phase_facial(
                         let uasset = template.build_uasset(&t.package_path, &t.asset_name, &encoded);
                         let uncomp_len = uasset.len() as u64;
                         let chunk_hash = IoStoreWriter::chunk_hash_20(&uasset);
-                        let blocks = IoStoreWriter::compress_chunk_blocks(&uasset, false);
+                        let blocks = IoStoreWriter::compress_chunk_blocks(&uasset, true);
                         batch.push(CompressedPackage {
                             rel_path: t.rel_path,
                             package_id: t.package_id,
