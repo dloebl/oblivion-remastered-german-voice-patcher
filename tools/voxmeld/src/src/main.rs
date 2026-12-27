@@ -451,32 +451,60 @@ fn run_phase_bsa(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let dst_path = out_dir.join(name);
         let src = bsa::Reader::open(src_path)
             .map_err(|e| format!("open remaster BSA {}: {e}", src_path.display()))?;
-        let ps = bsa::patch_copy(
+
+        // Never touch or emit BSAs that contain no German voice replacements
+        // (e.g. optional DLC BSAs when the user does not own German DLC files).
+        let has_german_voice = src
+            .folders
+            .iter()
+            .flat_map(|f| &f.entries)
+            .any(|e| eng.match_remaster_voice(&e.path, &orig_index).is_some());
+        if !has_german_voice {
+            println!("  {:<32} skipped (no German voices)", name);
+            continue;
+        }
+
+        let dst_path = out_dir.join(name);
+        // Valid 12-byte empty Oblivion .lip v1 stub (version=1, unpacked_size=0, packed=1).
+        const EMPTY_LIP_V1: [u8; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+
+        let ps = bsa::patch_copy_with_zlib(
             &src,
             &dst_path,
             Some(|e: &bsa::Entry| -> Result<Option<Vec<u8>>, String> {
-                let Some(m) = eng.match_remaster_voice(&e.path, &orig_index) else {
-                    return Ok(None);
-                };
-                let data = if m.is_custom {
-                    fs::read(custom_dir.join(&m.custom_path))
-                        .map_err(|err| format!("read custom {}: {err}", m.custom_path))?
-                } else {
-                    match orig_set.read_file(&m.archive_path)? {
-                        Some(d) => d,
-                        None => return Ok(None),
+                if dummy_bsa && e.path.starts_with("sound/voice/") && e.path.ends_with(".lip") {
+                    return Ok(Some(EMPTY_LIP_V1.to_vec()));
+                }
+                if let Some(m) = eng.match_remaster_voice(&e.path, &orig_index) {
+                    let data = if m.is_custom {
+                        fs::read(custom_dir.join(&m.custom_path))
+                            .map_err(|err| format!("read custom {}: {err}", m.custom_path))?
+                    } else {
+                        match orig_set.read_file(&m.archive_path)? {
+                            Some(d) => d,
+                            None => return Ok(None),
+                        }
+                    };
+                    if dummy_bsa && e.path.ends_with(".mp3") {
+                        if let Some(dummy) = dummy_mp3_matching_duration(&data) {
+                            return Ok(Some(dummy));
+                        }
                     }
-                };
-                if dummy_bsa && e.path.ends_with(".mp3") {
-                    if let Some(dummy) = dummy_mp3_matching_duration(&data) {
+                    return Ok(Some(data));
+                }
+                // In -dummy-bsa mode, also replace remaining English voice MP3s with
+                // duration-matched silent dummies (Wwise plays the English audio from PAK).
+                if dummy_bsa && e.path.starts_with("sound/voice/") && e.path.ends_with(".mp3") {
+                    let orig_en = src.read_entry(e)?;
+                    if let Some(dummy) = dummy_mp3_matching_duration(&orig_en) {
                         return Ok(Some(dummy));
                     }
                 }
-                Ok(Some(data))
+                Ok(None)
             }),
+            dummy_bsa,
         )
         .map_err(|e| format!("patch BSA {name}: {e}"))?;
 

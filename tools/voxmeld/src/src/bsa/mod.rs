@@ -441,7 +441,21 @@ pub fn write_header<W: Write>(w: &mut W, hdr: Header) -> io::Result<()> {
 pub fn patch_copy<F>(
     src: &Reader,
     dst_path: &Path,
+    replace_fn: Option<F>,
+) -> Result<PatchStats, String>
+where
+    F: FnMut(&Entry) -> Result<Option<Vec<u8>>, String>,
+{
+    patch_copy_with_zlib(src, dst_path, replace_fn, false)
+}
+
+/// Streams `src` into a new TES4 BSA at `dst_path`, optionally Zlib-compressing
+/// replaced entries (per-entry `SIZE_TOGGLE_COMPRESS` when smaller than raw).
+pub fn patch_copy_with_zlib<F>(
+    src: &Reader,
+    dst_path: &Path,
     mut replace_fn: Option<F>,
+    compress_replaced: bool,
 ) -> Result<PatchStats, String>
 where
     F: FnMut(&Entry) -> Result<Option<Vec<u8>>, String>,
@@ -521,6 +535,8 @@ where
         const MAX_DEDUP_SIZE: usize = 8 * 1024 * 1024;
         let mut seen: HashMap<[u8; 32], SharedLoc> =
             HashMap::with_capacity(src.header.file_count as usize);
+        let mut seen_uncomp: HashMap<([u8; 32], bool), SharedLoc> =
+            HashMap::with_capacity(if compress_replaced { 4096 } else { 0 });
 
         let mut data_cursor = data_start_offset;
         let mut updated_entries: Vec<Vec<(u64, u32, u32)>> = Vec::with_capacity(folder_count);
@@ -546,12 +562,43 @@ where
                     } else {
                         Vec::new()
                     };
-                    let (mut encoded, mut raw_size) = encode_entry_data(
-                        &new_data,
-                        hdr.archive_flags,
-                        e.is_compressed(hdr.archive_flags),
-                    )
-                    .map_err(|err| format!("encode {}: {err}", e.path))?;
+                    let want_comp = compress_replaced || e.is_compressed(hdr.archive_flags);
+                    // Fast dedup check before running Zlib when compress_replaced is enabled.
+                    let uncomp_key = if compress_replaced
+                        && embed_prefix.is_empty()
+                        && new_data.len() <= MAX_DEDUP_SIZE
+                    {
+                        Some((blake3_digest(&new_data), want_comp))
+                    } else {
+                        None
+                    };
+                    if let Some(k) = uncomp_key {
+                        if let Some(&loc) = seen_uncomp.get(&k) {
+                            stats.dedup_files += 1;
+                            stats.bytes_saved += (loc.raw_size & SIZE_MASK) as u64;
+                            stats.replaced_files += 1;
+                            fld_updates.push((e.file_hash, loc.raw_size, loc.offset));
+                            continue;
+                        }
+                    }
+
+                    let (mut encoded, mut raw_size) = if compress_replaced && !e.is_compressed(hdr.archive_flags) {
+                        let (z_enc, z_rsz) = encode_entry_data(&new_data, hdr.archive_flags, true)
+                            .map_err(|err| format!("encode {}: {err}", e.path))?;
+                        if z_enc.len() < new_data.len() {
+                            (z_enc, z_rsz)
+                        } else {
+                            encode_entry_data(&new_data, hdr.archive_flags, false)
+                                .map_err(|err| format!("encode {}: {err}", e.path))?
+                        }
+                    } else {
+                        encode_entry_data(
+                            &new_data,
+                            hdr.archive_flags,
+                            e.is_compressed(hdr.archive_flags),
+                        )
+                        .map_err(|err| format!("encode {}: {err}", e.path))?
+                    };
                     if !embed_prefix.is_empty() {
                         let mut combined = Vec::with_capacity(embed_prefix.len() + encoded.len());
                         combined.extend_from_slice(&embed_prefix);
@@ -575,7 +622,11 @@ where
                             bw.write_all(&encoded)
                                 .map_err(|err| format!("write replaced {}: {err}", e.path))?;
                             data_cursor += encoded.len() as u64;
-                            seen.insert(sum, SharedLoc { offset: off, raw_size });
+                            let loc = SharedLoc { offset: off, raw_size };
+                            seen.insert(sum, loc);
+                            if let Some(k) = uncomp_key {
+                                seen_uncomp.insert(k, loc);
+                            }
                             (off, raw_size)
                         }
                     } else {
