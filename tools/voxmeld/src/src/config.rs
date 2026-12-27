@@ -42,7 +42,7 @@ pub struct Config {
     pub dir_backup: PathBuf,
     pub remove_temp_files: bool,
     pub ignore_mismatch: bool,
-    pub generate_facial: bool,
+    pub generate_lipsync: bool,
     pub opus_bitrate: String,
     pub opus_gain_db: String,
     pub amounts: Amounts,
@@ -146,8 +146,9 @@ impl Config {
                 .get("IGNORE_MISMATCH")
                 .map(|v| v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
-            generate_facial: settings
-                .get("GENERATE_FACIAL")
+            generate_lipsync: settings
+                .get("GENERATE_LIPSYNC")
+                .or_else(|| settings.get("GENERATE_FACIAL"))
                 .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
                 .unwrap_or(true),
             opus_bitrate,
@@ -216,7 +217,7 @@ impl Config {
                     dir_backup: PathBuf::new(),
                     remove_temp_files: false,
                     ignore_mismatch: false,
-                    generate_facial: true,
+                    generate_lipsync: true,
                     opus_bitrate: DEFAULT_OPUS_BITRATE.to_string(),
                     opus_gain_db: DEFAULT_OPUS_GAIN_DB.to_string(),
                     amounts,
@@ -460,7 +461,7 @@ mod tests {
             dir_backup: backup_dir,
             remove_temp_files: false,
             ignore_mismatch: false,
-            generate_facial: true,
+            generate_lipsync: true,
             opus_bitrate: DEFAULT_OPUS_BITRATE.to_string(),
             opus_gain_db: DEFAULT_OPUS_GAIN_DB.to_string(),
             amounts: Amounts {

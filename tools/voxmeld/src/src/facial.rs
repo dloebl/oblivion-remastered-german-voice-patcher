@@ -1,4 +1,4 @@
-//! End-to-end facial animation generator (`-phase facial`):
+//! End-to-end lipsync animation generator (`-phase lipsync`):
 //! reads vanilla target paths and `SKEL_HumanoidHeadRig` schema from
 //! `OblivionRemastered-Windows.utoc/.ucas`, converts original `.lip` files
 //! (with PCM-RMS fallback for lines without `.lip`) into MetaHuman FACS curves,
@@ -100,7 +100,7 @@ fn match_facial_entry<'a>(
     by_stem.get(&clean_stem).copied()
 }
 
-pub fn run_phase_facial(
+pub fn run_phase_lipsync(
     cfg: &Config,
     eng: &mapping::Engine,
     mod_root: &Path,
@@ -119,11 +119,11 @@ pub fn run_phase_facial(
         ));
     }
 
-    println!("[FACIAL] Reading vanilla facial manifest from {}...", utoc_path.display());
+    println!("[LIPSYNC] Reading vanilla animation manifest from {}...", utoc_path.display());
     let manifest = iostore::read_vanilla_facial_manifest(&utoc_path, &ucas_path)?;
     let template = Arc::new(ZenAnimTemplate::from_vanilla_uasset(&manifest.sample_uasset)?);
     println!(
-        "[FACIAL] Found {} vanilla facial targets ({} imported packages, live SkeletonGuid loaded) in {:?}",
+        "[LIPSYNC] Found {} vanilla lipsync targets ({} imported packages, live SkeletonGuid loaded) in {:?}",
         manifest.entries.len(),
         template.imported_package_ids.len(),
         t0.elapsed()
@@ -226,11 +226,11 @@ pub fn run_phase_facial(
     let total_jobs = jobs.len();
 
     println!(
-        "[FACIAL] Matched {total_targets} targets ({matched_lip} .lip, {matched_audio_fallback} audio-fallback, {unmatched} unmatched) across {total_jobs} unique sources using {workers} workers..."
+        "[LIPSYNC] Matched {total_targets} targets ({matched_lip} .lip, {matched_audio_fallback} audio-fallback, {unmatched} unmatched) across {total_jobs} unique sources using {workers} workers..."
     );
 
     let container_name = format!(
-        "{}-facial-oblivion-remastered-voxmeld_{}_P",
+        "{}-lipsync-oblivion-remastered-voxmeld_{}_P",
         cfg.language, cfg.version
     );
     let out_base = mod_root
@@ -359,7 +359,7 @@ pub fn run_phase_facial(
                 let n = done_targets.fetch_add(1, Ordering::Relaxed) + 1;
                 if last_print.elapsed() >= Duration::from_secs(2) || n == total_targets {
                     print!(
-                        "\r[FACIAL] {n}/{total_targets} assets | {:.1} MB ucas | {} errors | {:?}",
+                        "\r[LIPSYNC] {n}/{total_targets} assets | {:.1} MB ucas | {} errors | {:?}",
                         (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
                         parse_errs.load(Ordering::Relaxed),
                         t0.elapsed()
@@ -377,7 +377,7 @@ pub fn run_phase_facial(
     writer.close()?;
 
     println!(
-        "[FACIAL] Wrote {}.{{utoc,ucas,pak}} ({} packages, {:.1} MB ucas, {} errors) in {:?}",
+        "[LIPSYNC] Wrote {}.{{utoc,ucas,pak}} ({} packages, {:.1} MB ucas, {} errors) in {:?}",
         out_base.display(),
         writer.package_count(),
         (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),

@@ -38,7 +38,7 @@ struct CliArgs {
     pak_path: String,
     baseline_dir: String,
     ignore_mismatch: bool,
-    no_facial: bool,
+    no_lipsync: bool,
     dummy_bsa: bool,
 }
 
@@ -63,7 +63,7 @@ impl Default for CliArgs {
             pak_path: String::new(),
             baseline_dir: String::new(),
             ignore_mismatch: false,
-            no_facial: false,
+            no_lipsync: false,
             dummy_bsa: false,
         }
     }
@@ -131,11 +131,11 @@ fn parse_args() -> Result<CliArgs, String> {
                     cfg.ignore_mismatch = true;
                 }
             }
-            "no-facial" => {
+            "no-lipsync" | "no-facial" => {
                 if let Some(v) = inline_val {
-                    cfg.no_facial = v.eq_ignore_ascii_case("true") || v == "1";
+                    cfg.no_lipsync = v.eq_ignore_ascii_case("true") || v == "1";
                 } else {
-                    cfg.no_facial = true;
+                    cfg.no_lipsync = true;
                 }
             }
             "dummy-bsa" => {
@@ -155,7 +155,7 @@ fn parse_args() -> Result<CliArgs, String> {
 fn print_usage() {
     println!("Usage: patcher [flags]");
     println!("  -root <path>         path to patcher repository root (default \".\")");
-    println!("  -phase <phase>       check, bsa, wem, pak, facial, all, verify, diff-bsa (default \"check\")");
+    println!("  -phase <phase>       check, bsa, wem, pak, lipsync, all, verify, diff-bsa (default \"check\")");
     println!("  -in <file>           input audio/video file (for -phase wem)");
     println!("  -out <path>          output file (for -phase wem) or Mod output directory");
     println!("  -obre <dir>          override DIRECTORY_OBRE");
@@ -169,7 +169,7 @@ fn print_usage() {
     println!("  -pak <file>          path to .pak file (for -phase verify)");
     println!("  -baseline <dir>      path to baseline Mod/BSA directory (for -phase diff-bsa)");
     println!("  -ignore-mismatch     ignore original BSA size mismatch");
-    println!("  -no-facial           skip facial animation generation during -phase all");
+    println!("  -no-lipsync          skip lipsync animation generation during -phase all");
 }
 
 fn main() {
@@ -219,7 +219,7 @@ fn main() {
             println!("  Opus bitrate:    {}", cfg.opus_bitrate);
             println!("  Opus gain (dB):  {}", cfg.opus_gain_db);
             println!("  Ignore mismatch: {}", cfg.ignore_mismatch);
-            println!("  Generate facial: {}", cfg.generate_facial && !cli.no_facial);
+            println!("  Generate lipsync: {}", cfg.generate_lipsync && !cli.no_lipsync);
             println!(
                 "  Expected audios: {} (with DLC: {})",
                 cfg.amounts.expected_amount_audios, cfg.amounts.expected_amount_audios_with_dlc
@@ -267,8 +267,8 @@ fn main() {
                 process::exit(1);
             }
         }
-        "facial" => {
-            if let Err(e) = facial::run_phase_facial(&cfg, &eng, &mod_root, cli.workers) {
+        "lipsync" => {
+            if let Err(e) = facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers) {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
@@ -299,9 +299,9 @@ fn main() {
                 eprintln!("ERROR: PAK phase failed: {e}");
                 process::exit(1);
             }
-            if cfg.generate_facial && !cli.no_facial {
-                if let Err(e) = facial::run_phase_facial(&cfg, &eng, &mod_root, cli.workers) {
-                    eprintln!("ERROR: FACIAL phase failed: {e}");
+            if cfg.generate_lipsync && !cli.no_lipsync {
+                if let Err(e) = facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers) {
+                    eprintln!("ERROR: LIPSYNC phase failed: {e}");
                     process::exit(1);
                 }
             }
@@ -342,7 +342,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "ERROR: unknown phase {other:?} (available: check, bsa, wem, pak, facial, all, verify, diff-bsa)"
+                "ERROR: unknown phase {other:?} (available: check, bsa, wem, pak, lipsync, all, verify, diff-bsa)"
             );
             process::exit(2);
         }

@@ -5,13 +5,13 @@ https://discord.gg/TVfn6xkBhB
 # Important notes
 - You have to own both Oblivion Remastered as well as the original German version of Oblivion
 - Some voices are still in English. This will be improved in a future version
-- Facial animations / lipsync are generated automatically in Pure Rust from the original German `.lip` files into a UE 5.3 IoStore container (`.utoc`/`.ucas`/`.pak`)
+- Lipsync animations are generated automatically in Pure Rust from the original German `.lip` files into a UE 5.3 IoStore container (`.utoc`/`.ucas`/`.pak`)
 - Further development of this mod will take place here on GitHub and mirrored to Nexus Mods: https://www.nexusmods.com/oblivionremastered/mods/1092
 
 # Requirements
 - Windows
 - Oblivion Remastered and the original German version of Oblivion installed locally
-- About 6 GB of free storage (`~3.5 GB` `.bsa` + `~1.5 GB` deduplicated `.pak` at default `64k` SWB VBR + `~0.6 GB` facial `.ucas`)
+- About 6 GB of free storage (`~3.5 GB` `.bsa` + `~1.5 GB` deduplicated `.pak` at default `64k` SWB VBR + `~0.6 GB` lipsync `.ucas`)
 
 # Audio settings
 Optional, configurable in `config\settings.txt` or via CLI flags:
@@ -20,7 +20,7 @@ Optional, configurable in `config\settings.txt` or via CLI flags:
 | --- | --- | --- | --- |
 | `OPUS_BITRATE` | `-bitrate` | `64k` | Opus target bitrate (Superwideband 0–12 kHz, VBR + 4-byte silence frames + content-addressed `.pak` deduplication). Sources are 64 kbit/s mono MP3 with 99.6% energy below 12 kHz (`64k` VBR ≈ 1.5 GB, `72k` VBR ≈ 1.7 GB) |
 | `OPUS_GAIN_DB` | `-gain` | `-4.6` | Level correction. German Oblivion runs ~+4.75 dB louder than the Remaster while BNK volumes match English levels. Set to `0` to keep original loudness |
-| `GENERATE_FACIAL` | `-no-facial` | `true` | Generates German facial animations / lipsync (`.utoc`/`.ucas`/`.pak`) directly from the original `.lip` files. Set to `false` or pass `-no-facial` to skip |
+| `GENERATE_LIPSYNC` | `-no-lipsync` | `true` | Generates German lipsync animations (`.utoc`/`.ucas`/`.pak`) directly from the original `.lip` files. Set to `false` or pass `-no-lipsync` to skip |
 | — | `-workers` | CPU count | Number of parallel encoding workers |
 | — | `-encoder` | `native` | Built-in 100% Safe Rust audio pipeline (in-tree MP3/Bink/WAV decoders, polyphase resampler, RFC 6716 CELT Opus encoder — no FFmpeg or external DLLs required) |
 
@@ -38,8 +38,8 @@ Optional, configurable in `config\settings.txt` or via CLI flags:
   -orig "D:\SteamLibrary\steamapps\common\Oblivion\Data" `
   -out "Mod"
 ```
-Available phases: `check`, `bsa`, `wem`, `pak`, `facial`, `all`, `verify`, `diff-bsa`.
-Additional path overrides: `-backup <dir>`, `-ignore-mismatch`, `-no-facial`, `-pak <file>`, `-baseline <dir>`.
+Available phases: `check`, `bsa`, `wem`, `pak`, `lipsync`, `all`, `verify`, `diff-bsa`.
+Additional path overrides: `-backup <dir>`, `-ignore-mismatch`, `-no-lipsync`, `-pak <file>`, `-baseline <dir>`.
 
 # Open Source credits
 The patcher is built in 100% Safe Rust (`#![forbid(unsafe_code)]`) with zero external dependencies. The following open source references were used for the in-tree implementations. A big thank you to the original authors!
