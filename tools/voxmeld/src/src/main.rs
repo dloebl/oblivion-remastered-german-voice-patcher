@@ -19,6 +19,7 @@ use voxmeld::facial;
 use voxmeld::mapping;
 use voxmeld::pak;
 use voxmeld::wem::{self, Encoder, NativeEncoder};
+use voxmeld::zlib::compress_zlib;
 
 struct CliArgs {
     repo_root: String,
@@ -491,6 +492,8 @@ struct PreparedBnk {
     wem_out_path: String,
     data: Vec<u8>,
     sha1: [u8; 20],
+    zlib_data: Vec<u8>,
+    zlib_sha1: [u8; 20],
 }
 
 struct EncodedResult {
@@ -722,6 +725,8 @@ fn run_phase_pak(
                                             bnk::patch(&raw_bnk, wem_data.len() as u32)
                                         {
                                             let bnk_sha1 = sha1_digest(&patched_bnk);
+                                            let zlib_data = compress_zlib(&patched_bnk);
+                                            let zlib_sha1 = sha1_digest(&zlib_data);
                                             bnks.push(PreparedBnk {
                                                 out_path: rt.out_path.clone(),
                                                 wem_out_path: bnk::media_out_path(
@@ -730,6 +735,8 @@ fn run_phase_pak(
                                                 ),
                                                 data: patched_bnk,
                                                 sha1: bnk_sha1,
+                                                zlib_data,
+                                                zlib_sha1,
                                             });
                                         }
                                     }
@@ -770,8 +777,14 @@ fn run_phase_pak(
                 continue;
             }
             for pb in r.bnks {
-                pw.write_file_prehashed(&pb.out_path, &pb.data, pb.sha1)
-                    .map_err(|e| format!("write bnk {}: {e}", pb.out_path))?;
+                pw.write_file_zlib_precompressed(
+                    &pb.out_path,
+                    &pb.data,
+                    pb.sha1,
+                    &pb.zlib_data,
+                    pb.zlib_sha1,
+                )
+                .map_err(|e| format!("write bnk {}: {e}", pb.out_path))?;
                 let wem_key = pb.wem_out_path.to_lowercase();
                 if written_media.insert(wem_key) {
                     pw.write_file_prehashed(&pb.wem_out_path, &r.wem_data, r.wem_sha1)
@@ -798,8 +811,10 @@ fn run_phase_pak(
     write_res?;
     pw.close().map_err(|e| format!("finalize pak: {e}"))?;
     println!(
-        "[PAK] Wrote {} (bnks={written_bnks} wems={written_wems} pathDedup={skipped_wems} contentDedup={} saved={:.1}MB entries={} errors={encode_errs} elapsed={:?})",
+        "[PAK] Wrote {} (bnks={written_bnks} zlibBnks={} zlibSaved={:.1}MB wems={written_wems} pathDedup={skipped_wems} contentDedup={} dedupSaved={:.1}MB entries={} errors={encode_errs} elapsed={:?})",
         out_pak_path.display(),
+        pw.zlib_count(),
+        (pw.zlib_bytes_saved() as f64) / (1024.0 * 1024.0),
         pw.dedup_count(),
         (pw.dedup_bytes_saved() as f64) / (1024.0 * 1024.0),
         pw.entry_count(),

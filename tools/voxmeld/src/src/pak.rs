@@ -6,29 +6,37 @@ use std::path::{Path, PathBuf};
 use crate::bsa::read_exact_at;
 use crate::crypto::sha1_digest;
 use crate::kraken;
-use crate::zlib::decompress_zlib;
+use crate::zlib::{compress_zlib, decompress_zlib};
 
 pub const MAGIC: u32 = 0x5A6F_12E1;
 pub const VERSION_V11: u32 = 11;
 pub const FOOTER_SIZE_V11: usize = 16 + 1 + 4 + 4 + 8 + 8 + 20 + 5 * 32; // 221 bytes
 pub const ENTRY_HEADER_SIZE: usize = 8 + 8 + 8 + 4 + 20 + 1 + 4; // 53 bytes
+const COMPRESSED_ENTRY_HEADER_SIZE_1BLK: usize = 8 + 8 + 8 + 4 + 20 + 4 + 16 + 1 + 4; // 73 bytes
+const MAX_SINGLE_BLOCK_SIZE: usize = 65536;
 
 struct WrittenEntry {
     path: String,
     offset: u64,
-    size: u64,
+    uncompressed_size: u64,
+    compressed_size: u64,
+    compression_method: u32,
 }
 
-/// Streams files sequentially into an unencrypted, uncompressed UE PAK V11 archive
-/// with automatic content-addressed `(SHA-1, size)` offset deduplication.
+/// Streams files sequentially into an unencrypted UE PAK V11 archive
+/// with automatic content-addressed `(SHA-1, size, method)` offset deduplication
+/// and optional per-file single-block Zlib compression.
 pub struct Writer {
     bw: BufWriter<File>,
     mount_point: String,
     offset: u64,
     entries: Vec<WrittenEntry>,
-    dedup_map: HashMap<([u8; 20], u64), u64>,
+    dedup_map: HashMap<([u8; 20], u64, u32), u64>,
     dedup_count: usize,
     dedup_bytes_saved: u64,
+    used_zlib: bool,
+    zlib_count: usize,
+    zlib_bytes_saved: u64,
     closed: bool,
 }
 
@@ -47,6 +55,9 @@ impl Writer {
             dedup_map: HashMap::new(),
             dedup_count: 0,
             dedup_bytes_saved: 0,
+            used_zlib: false,
+            zlib_count: 0,
+            zlib_bytes_saved: 0,
             closed: false,
         })
     }
@@ -69,13 +80,15 @@ impl Writer {
         let norm = norm.strip_prefix('/').unwrap_or(&norm).to_string();
         let size = data.len() as u64;
 
-        if let Some(&existing_offset) = self.dedup_map.get(&(sum, size)) {
+        if let Some(&existing_offset) = self.dedup_map.get(&(sum, size, 0)) {
             self.dedup_count += 1;
             self.dedup_bytes_saved += (ENTRY_HEADER_SIZE as u64) + size;
             self.entries.push(WrittenEntry {
                 path: norm,
                 offset: existing_offset,
-                size,
+                uncompressed_size: size,
+                compressed_size: size,
+                compression_method: 0,
             });
             return Ok(());
         }
@@ -94,11 +107,104 @@ impl Writer {
             .map_err(|e| format!("write entry data: {e}"))?;
         self.offset += (ENTRY_HEADER_SIZE as u64) + size;
 
-        self.dedup_map.insert((sum, size), entry_start);
+        self.dedup_map.insert((sum, size, 0), entry_start);
         self.entries.push(WrittenEntry {
             path: norm,
             offset: entry_start,
-            size,
+            uncompressed_size: size,
+            compressed_size: size,
+            compression_method: 0,
+        });
+        Ok(())
+    }
+
+    /// Writes a file using single-block Zlib compression if it is `<= 64 KiB`
+    /// and strictly smaller than storing it uncompressed (accounting for header
+    /// and index overhead); otherwise falls back to uncompressed storage.
+    pub fn write_file_zlib(&mut self, rel_path: &str, raw_data: &[u8]) -> Result<(), String> {
+        let raw_sha1 = sha1_digest(raw_data);
+        if raw_data.len() > MAX_SINGLE_BLOCK_SIZE {
+            return self.write_file_prehashed(rel_path, raw_data, raw_sha1);
+        }
+        let comp = compress_zlib(raw_data);
+        let comp_sha1 = sha1_digest(&comp);
+        self.write_file_zlib_precompressed(rel_path, raw_data, raw_sha1, &comp, comp_sha1)
+    }
+
+    /// Same as `write_file_zlib`, using caller-precomputed Zlib payload and SHA-1 digests
+    /// (allowing parallel compression in worker threads).
+    pub fn write_file_zlib_precompressed(
+        &mut self,
+        rel_path: &str,
+        raw_data: &[u8],
+        raw_sha1: [u8; 20],
+        comp_data: &[u8],
+        comp_sha1: [u8; 20],
+    ) -> Result<(), String> {
+        if self.closed {
+            return Err("pak writer is closed".to_string());
+        }
+        // Compressed single-block entry adds +20B inline header +4B encoded entry = +24B overhead.
+        if raw_data.len() > MAX_SINGLE_BLOCK_SIZE
+            || comp_data.len() + COMPRESSED_ENTRY_HEADER_SIZE_1BLK + 4
+                >= raw_data.len() + ENTRY_HEADER_SIZE
+        {
+            return self.write_file_prehashed(rel_path, raw_data, raw_sha1);
+        }
+
+        let norm = rel_path.replace('\\', "/");
+        let norm = norm.strip_prefix('/').unwrap_or(&norm).to_string();
+        let uncomp_size = raw_data.len() as u64;
+        let comp_size = comp_data.len() as u64;
+
+        if let Some(&existing_offset) = self.dedup_map.get(&(comp_sha1, uncomp_size, 1)) {
+            self.dedup_count += 1;
+            self.dedup_bytes_saved += (COMPRESSED_ENTRY_HEADER_SIZE_1BLK as u64) + comp_size;
+            self.entries.push(WrittenEntry {
+                path: norm,
+                offset: existing_offset,
+                uncompressed_size: uncomp_size,
+                compressed_size: comp_size,
+                compression_method: 1,
+            });
+            return Ok(());
+        }
+
+        let block_start = COMPRESSED_ENTRY_HEADER_SIZE_1BLK as u64;
+        let block_end = block_start + comp_size;
+        let mut hdr = [0u8; COMPRESSED_ENTRY_HEADER_SIZE_1BLK];
+        hdr[8..16].copy_from_slice(&comp_size.to_le_bytes());
+        hdr[16..24].copy_from_slice(&uncomp_size.to_le_bytes());
+        hdr[24..28].copy_from_slice(&1u32.to_le_bytes()); // method 1 = Zlib
+        hdr[28..48].copy_from_slice(&comp_sha1);
+        hdr[48..52].copy_from_slice(&1u32.to_le_bytes()); // block_count = 1
+        hdr[52..60].copy_from_slice(&block_start.to_le_bytes());
+        hdr[60..68].copy_from_slice(&block_end.to_le_bytes());
+        hdr[68] = 0; // flags = 0 (unencrypted)
+        hdr[69..73].copy_from_slice(&(uncomp_size as u32).to_le_bytes());
+
+        let entry_start = self.offset;
+        self.bw
+            .write_all(&hdr)
+            .map_err(|e| format!("write compressed entry hdr: {e}"))?;
+        self.bw
+            .write_all(comp_data)
+            .map_err(|e| format!("write compressed entry data: {e}"))?;
+        self.offset += (COMPRESSED_ENTRY_HEADER_SIZE_1BLK as u64) + comp_size;
+
+        self.used_zlib = true;
+        self.zlib_count += 1;
+        let raw_total = (ENTRY_HEADER_SIZE as u64) + uncomp_size;
+        let comp_total = (COMPRESSED_ENTRY_HEADER_SIZE_1BLK as u64) + comp_size + 4;
+        self.zlib_bytes_saved += raw_total.saturating_sub(comp_total);
+
+        self.dedup_map.insert((comp_sha1, uncomp_size, 1), entry_start);
+        self.entries.push(WrittenEntry {
+            path: norm,
+            offset: entry_start,
+            uncompressed_size: uncomp_size,
+            compressed_size: comp_size,
+            compression_method: 1,
         });
         Ok(())
     }
@@ -115,6 +221,14 @@ impl Writer {
         self.dedup_bytes_saved
     }
 
+    pub fn zlib_count(&self) -> usize {
+        self.zlib_count
+    }
+
+    pub fn zlib_bytes_saved(&self) -> u64 {
+        self.zlib_bytes_saved
+    }
+
     pub fn close(&mut self) -> Result<(), String> {
         if self.closed {
             return Ok(());
@@ -122,19 +236,26 @@ impl Writer {
         self.closed = true;
 
         // Build EncodedEntries buffer.
-        let mut encoded_buf = Vec::with_capacity(self.entries.len() * 12);
+        let mut encoded_buf = Vec::with_capacity(self.entries.len() * 16);
         let mut encoded_offsets = Vec::with_capacity(self.entries.len());
         for e in &self.entries {
             encoded_offsets.push(encoded_buf.len() as i32);
             let mut flags = 0u32;
             let offset32 = e.offset <= 0xFFFF_FFFF;
-            let size32 = e.size <= 0xFFFF_FFFF;
+            let uncomp32 = e.uncompressed_size <= 0xFFFF_FFFF;
+            let comp32 = e.compressed_size <= 0xFFFF_FFFF;
             if offset32 {
                 flags |= 1 << 31;
             }
-            if size32 {
+            if uncomp32 {
                 flags |= 1 << 30;
+            }
+            if comp32 {
                 flags |= 1 << 29;
+            }
+            if e.compression_method != 0 {
+                flags |= (e.compression_method & 0x3F) << 23;
+                flags |= 1 << 6; // block_count = 1; bits 0..5 = 0 => CompressionBlockSize == UncompressedSize
             }
             encoded_buf.extend_from_slice(&flags.to_le_bytes());
             if offset32 {
@@ -142,10 +263,17 @@ impl Writer {
             } else {
                 encoded_buf.extend_from_slice(&e.offset.to_le_bytes());
             }
-            if size32 {
-                encoded_buf.extend_from_slice(&(e.size as u32).to_le_bytes());
+            if uncomp32 {
+                encoded_buf.extend_from_slice(&(e.uncompressed_size as u32).to_le_bytes());
             } else {
-                encoded_buf.extend_from_slice(&e.size.to_le_bytes());
+                encoded_buf.extend_from_slice(&e.uncompressed_size.to_le_bytes());
+            }
+            if e.compression_method != 0 {
+                if comp32 {
+                    encoded_buf.extend_from_slice(&(e.compressed_size as u32).to_le_bytes());
+                } else {
+                    encoded_buf.extend_from_slice(&e.compressed_size.to_le_bytes());
+                }
             }
         }
 
@@ -243,6 +371,9 @@ impl Writer {
         footer[25..33].copy_from_slice(&index_offset.to_le_bytes());
         footer[33..41].copy_from_slice(&(primary_index.len() as u64).to_le_bytes());
         footer[41..61].copy_from_slice(&index_hash);
+        if self.used_zlib {
+            footer[61..65].copy_from_slice(b"Zlib");
+        }
 
         self.bw
             .write_all(&footer)
@@ -652,5 +783,48 @@ mod tests {
         assert_eq!(r.read_entry(e1).unwrap(), shared);
         assert_eq!(r.read_entry(e2).unwrap(), unique);
         assert_eq!(r.read_entry(e3).unwrap(), shared);
+    }
+
+    #[test]
+    fn test_zlib_compressed_entry_round_trip() {
+        let tmp = crate::testutil::TempDir::new();
+        let pak_path = tmp.path().join("zlib.pak");
+
+        let compressible = b"BKHD\x1c\x00\x00\x00".repeat(80);
+        let tiny = b"SHORT";
+
+        let mut w = Writer::create(&pak_path, "../../../OblivionRemastered").unwrap();
+        w.write_file_zlib("Content/WwiseAudio/Event/English(US)/a.bnk", &compressible)
+            .unwrap();
+        w.write_file_zlib("Content/WwiseAudio/Event/English(US)/b.bnk", &compressible)
+            .unwrap();
+        w.write_file_zlib("Content/WwiseAudio/Event/English(US)/tiny.bnk", tiny)
+            .unwrap();
+        assert_eq!(w.zlib_count(), 1);
+        assert_eq!(w.dedup_count(), 1);
+        assert!(w.zlib_bytes_saved() > 0);
+        w.close().unwrap();
+
+        let r = Reader::open(&pak_path).unwrap();
+        assert_eq!(r.compression_methods, vec!["Zlib".to_string()]);
+        let ea = r
+            .entries
+            .get("content/wwiseaudio/event/english(us)/a.bnk")
+            .unwrap();
+        let eb = r
+            .entries
+            .get("content/wwiseaudio/event/english(us)/b.bnk")
+            .unwrap();
+        let et = r
+            .entries
+            .get("content/wwiseaudio/event/english(us)/tiny.bnk")
+            .unwrap();
+        assert_eq!(ea.compression_method, 1);
+        assert_eq!(eb.compression_method, 1);
+        assert_eq!(ea.offset, eb.offset);
+        assert_eq!(et.compression_method, 0);
+        assert_eq!(r.read_entry(ea).unwrap(), compressible);
+        assert_eq!(r.read_entry(eb).unwrap(), compressible);
+        assert_eq!(r.read_entry(et).unwrap(), tiny);
     }
 }
