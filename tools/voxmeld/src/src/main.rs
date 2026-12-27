@@ -11,6 +11,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use voxmeld::audio::mp3::dummy_mp3_matching_duration;
 use voxmeld::bnk;
 use voxmeld::bsa;
 use voxmeld::config::{self, Config};
@@ -38,6 +39,7 @@ struct CliArgs {
     baseline_dir: String,
     ignore_mismatch: bool,
     no_facial: bool,
+    dummy_bsa: bool,
 }
 
 impl Default for CliArgs {
@@ -62,6 +64,7 @@ impl Default for CliArgs {
             baseline_dir: String::new(),
             ignore_mismatch: false,
             no_facial: false,
+            dummy_bsa: false,
         }
     }
 }
@@ -133,6 +136,13 @@ fn parse_args() -> Result<CliArgs, String> {
                     cfg.no_facial = v.eq_ignore_ascii_case("true") || v == "1";
                 } else {
                     cfg.no_facial = true;
+                }
+            }
+            "dummy-bsa" => {
+                if let Some(v) = inline_val {
+                    cfg.dummy_bsa = v.eq_ignore_ascii_case("true") || v == "1";
+                } else {
+                    cfg.dummy_bsa = true;
                 }
             }
             other => return Err(format!("unknown flag: -{other}")),
@@ -227,7 +237,7 @@ fn main() {
             );
         }
         "bsa" => {
-            if let Err(e) = run_phase_bsa(&cfg, &eng, &mod_root) {
+            if let Err(e) = run_phase_bsa(&cfg, &eng, &mod_root, cli.dummy_bsa) {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
@@ -265,7 +275,7 @@ fn main() {
         }
         "all" => {
             let (bsa_res, pak_res) = std::thread::scope(|s| {
-                let bsa_handle = s.spawn(|| run_phase_bsa(&cfg, &eng, &mod_root));
+                let bsa_handle = s.spawn(|| run_phase_bsa(&cfg, &eng, &mod_root, cli.dummy_bsa));
                 let pak_handle = s.spawn(|| {
                     run_phase_pak(
                         &cfg,
@@ -391,7 +401,12 @@ fn run_phase_wem(
     Ok(())
 }
 
-fn run_phase_bsa(cfg: &Config, eng: &mapping::Engine, mod_root: &Path) -> Result<(), String> {
+fn run_phase_bsa(
+    cfg: &Config,
+    eng: &mapping::Engine,
+    mod_root: &Path,
+    dummy_bsa: bool,
+) -> Result<(), String> {
     let t0 = Instant::now();
     let orig_res = cfg.resolve_original_bsas()?;
     for w in &orig_res.warnings {
@@ -446,12 +461,21 @@ fn run_phase_bsa(cfg: &Config, eng: &mapping::Engine, mod_root: &Path) -> Result
                 let Some(m) = eng.match_remaster_voice(&e.path, &orig_index) else {
                     return Ok(None);
                 };
-                if m.is_custom {
-                    let data = fs::read(custom_dir.join(&m.custom_path))
-                        .map_err(|err| format!("read custom {}: {err}", m.custom_path))?;
-                    return Ok(Some(data));
+                let data = if m.is_custom {
+                    fs::read(custom_dir.join(&m.custom_path))
+                        .map_err(|err| format!("read custom {}: {err}", m.custom_path))?
+                } else {
+                    match orig_set.read_file(&m.archive_path)? {
+                        Some(d) => d,
+                        None => return Ok(None),
+                    }
+                };
+                if dummy_bsa && e.path.ends_with(".mp3") {
+                    if let Some(dummy) = dummy_mp3_matching_duration(&data) {
+                        return Ok(Some(dummy));
+                    }
                 }
-                orig_set.read_file(&m.archive_path)
+                Ok(Some(data))
             }),
         )
         .map_err(|e| format!("patch BSA {name}: {e}"))?;

@@ -1587,10 +1587,100 @@ pub fn decode_mp3(data: &[u8]) -> Result<DecodedAudio, String> {
     })
 }
 
+/// Scans an MP3 bitstream and returns its duration expressed in 44.1 kHz
+/// MPEG-1 Layer III frames (1152 samples = 26.1224 ms per frame).
+pub fn mp3_duration_frames_44k(input: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    // Skip optional ID3v2 tag at start of file.
+    if input.len() >= 10 && &input[0..3] == b"ID3" {
+        let sz = ((usize::from(input[6] & 0x7F)) << 21)
+            | ((usize::from(input[7] & 0x7F)) << 14)
+            | ((usize::from(input[8] & 0x7F)) << 7)
+            | usize::from(input[9] & 0x7F);
+        pos = (10 + sz).min(input.len());
+    }
+
+    let mut total_secs = 0.0f64;
+    let mut frames_44k = 0usize;
+    let mut all_44k_1152 = true;
+
+    while pos + 4 <= input.len() {
+        let h = &input[pos..];
+        if hdr_is_null_or_tag(h, input.len() - pos) {
+            break;
+        }
+        if !hdr_valid(h) || hdr_is_free_format(h) {
+            pos += 1;
+            continue;
+        }
+        let fbytes = hdr_frame_bytes(h, 0) + hdr_padding(h);
+        if fbytes < 4 || pos + fbytes > input.len() {
+            break;
+        }
+        let spc = hdr_frame_samples(h);
+        let sr = hdr_sample_rate_hz(h);
+        if sr == 0 || spc == 0 {
+            pos += 1;
+            continue;
+        }
+        if sr == 44100 && spc == 1152 {
+            frames_44k += 1;
+        } else {
+            all_44k_1152 = false;
+        }
+        total_secs += (spc as f64) / (sr as f64);
+        pos += fbytes;
+    }
+
+    if total_secs <= 0.0 {
+        return None;
+    }
+    if all_44k_1152 {
+        Some(frames_44k.max(1))
+    } else {
+        Some(((total_secs * 44100.0) / 1152.0).round().max(1.0) as usize)
+    }
+}
+
+/// Builds a valid, spec-compliant silent CBR MPEG-1 Layer III MP3
+/// (44.1 kHz, Mono, 32 kbps, 104 bytes/frame) with `frame_count_44k` frames.
+pub fn build_silent_mp3(frame_count_44k: usize) -> Vec<u8> {
+    const SILENT_FRAME_SIZE: usize = 104;
+    // MPEG-1 (11), Layer III (01), no CRC (1) => 0xFF 0xFB
+    // 32 kbps (0001), 44.1 kHz (00), pad=0, priv=0 => 0x10
+    // Mono (11), mode_ext=00, copy=0, orig=1, emph=00 => 0xC4
+    const HEADER: [u8; 4] = [0xFF, 0xFB, 0x10, 0xC4];
+
+    let frames = frame_count_44k.max(1);
+    let mut out = vec![0u8; frames * SILENT_FRAME_SIZE];
+    for f in 0..frames {
+        let off = f * SILENT_FRAME_SIZE;
+        out[off..off + 4].copy_from_slice(&HEADER);
+    }
+    out
+}
+
+/// Produces a silent 32 kbps CBR MP3 with the exact same duration as `input`.
+pub fn dummy_mp3_matching_duration(input: &[u8]) -> Option<Vec<u8>> {
+    mp3_duration_frames_44k(input).map(build_silent_mp3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_silent_mp3_decodes_cleanly() {
+        let silent = build_silent_mp3(50);
+        assert_eq!(silent.len(), 50 * 104);
+        assert_eq!(mp3_duration_frames_44k(&silent), Some(50));
+        let dec = decode_mp3(&silent).unwrap();
+        assert_eq!(dec.sample_rate, 44100);
+        assert_eq!(dec.channels, 1);
+        assert_eq!(dec.samples.len(), 50 * 1152);
+        assert!(dec.samples.iter().all(|&s| s == 0.0));
+    }
 
     #[test]
     #[ignore]
