@@ -19,12 +19,16 @@ struct WrittenEntry {
     size: u64,
 }
 
-/// Streams files sequentially into an unencrypted, uncompressed UE PAK V11 archive.
+/// Streams files sequentially into an unencrypted, uncompressed UE PAK V11 archive
+/// with automatic content-addressed `(SHA-1, size)` offset deduplication.
 pub struct Writer {
     bw: BufWriter<File>,
     mount_point: String,
     offset: u64,
     entries: Vec<WrittenEntry>,
+    dedup_map: HashMap<([u8; 20], u64), u64>,
+    dedup_count: usize,
+    dedup_bytes_saved: u64,
     closed: bool,
 }
 
@@ -40,6 +44,9 @@ impl Writer {
             mount_point: mount_point.to_string(),
             offset: 0,
             entries: Vec::new(),
+            dedup_map: HashMap::new(),
+            dedup_count: 0,
+            dedup_bytes_saved: 0,
             closed: false,
         })
     }
@@ -62,6 +69,17 @@ impl Writer {
         let norm = norm.strip_prefix('/').unwrap_or(&norm).to_string();
         let size = data.len() as u64;
 
+        if let Some(&existing_offset) = self.dedup_map.get(&(sum, size)) {
+            self.dedup_count += 1;
+            self.dedup_bytes_saved += (ENTRY_HEADER_SIZE as u64) + size;
+            self.entries.push(WrittenEntry {
+                path: norm,
+                offset: existing_offset,
+                size,
+            });
+            return Ok(());
+        }
+
         let mut hdr = [0u8; ENTRY_HEADER_SIZE];
         hdr[8..16].copy_from_slice(&size.to_le_bytes());
         hdr[16..24].copy_from_slice(&size.to_le_bytes());
@@ -76,6 +94,7 @@ impl Writer {
             .map_err(|e| format!("write entry data: {e}"))?;
         self.offset += (ENTRY_HEADER_SIZE as u64) + size;
 
+        self.dedup_map.insert((sum, size), entry_start);
         self.entries.push(WrittenEntry {
             path: norm,
             offset: entry_start,
@@ -86,6 +105,14 @@ impl Writer {
 
     pub fn entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn dedup_count(&self) -> usize {
+        self.dedup_count
+    }
+
+    pub fn dedup_bytes_saved(&self) -> u64 {
+        self.dedup_bytes_saved
     }
 
     pub fn close(&mut self) -> Result<(), String> {
@@ -581,5 +608,49 @@ mod tests {
             let got = r.read_entry(e).unwrap();
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn test_content_deduplication_shares_offset() {
+        let tmp = crate::testutil::TempDir::new();
+        let pak_path = tmp.path().join("dedup.pak");
+
+        let shared = b"RIFF-SHARED-WEM-PAYLOAD-0123456789ABCDEF";
+        let unique = b"RIFF-UNIQUE-WEM-PAYLOAD";
+
+        let mut w = Writer::create(&pak_path, "../../../OblivionRemastered").unwrap();
+        w.write_file("Content/WwiseAudio/Media/English(US)/1001.wem", shared)
+            .unwrap();
+        w.write_file("Content/WwiseAudio/Media/English(US)/1002.wem", unique)
+            .unwrap();
+        w.write_file("Content/WwiseAudio/Media/English(US)/1003.wem", shared)
+            .unwrap();
+        assert_eq!(w.entry_count(), 3);
+        assert_eq!(w.dedup_count(), 1);
+        assert_eq!(
+            w.dedup_bytes_saved(),
+            (ENTRY_HEADER_SIZE + shared.len()) as u64
+        );
+        w.close().unwrap();
+
+        let r = Reader::open(&pak_path).unwrap();
+        assert_eq!(r.entries.len(), 3);
+        let e1 = r
+            .entries
+            .get("content/wwiseaudio/media/english(us)/1001.wem")
+            .unwrap();
+        let e2 = r
+            .entries
+            .get("content/wwiseaudio/media/english(us)/1002.wem")
+            .unwrap();
+        let e3 = r
+            .entries
+            .get("content/wwiseaudio/media/english(us)/1003.wem")
+            .unwrap();
+        assert_eq!(e1.offset, e3.offset);
+        assert_ne!(e1.offset, e2.offset);
+        assert_eq!(r.read_entry(e1).unwrap(), shared);
+        assert_eq!(r.read_entry(e2).unwrap(), unique);
+        assert_eq!(r.read_entry(e3).unwrap(), shared);
     }
 }

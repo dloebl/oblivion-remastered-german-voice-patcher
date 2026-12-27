@@ -798,8 +798,10 @@ fn run_phase_pak(
     write_res?;
     pw.close().map_err(|e| format!("finalize pak: {e}"))?;
     println!(
-        "[PAK] Wrote {} (bnks={written_bnks} wems={written_wems} dedup={skipped_wems} entries={} errors={encode_errs} elapsed={:?})",
+        "[PAK] Wrote {} (bnks={written_bnks} wems={written_wems} pathDedup={skipped_wems} contentDedup={} saved={:.1}MB entries={} errors={encode_errs} elapsed={:?})",
         out_pak_path.display(),
+        pw.dedup_count(),
+        (pw.dedup_bytes_saved() as f64) / (1024.0 * 1024.0),
         pw.entry_count(),
         t0.elapsed()
     );
