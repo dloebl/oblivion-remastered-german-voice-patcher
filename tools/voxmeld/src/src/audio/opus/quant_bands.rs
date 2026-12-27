@@ -32,6 +32,7 @@ pub fn quant_coarse_energy(
     band_e: &[f32; NB_EBANDS],
     old_band_e: &mut [f32; NB_EBANDS],
     error: &mut [f32; NB_EBANDS],
+    end: usize,
     intra: bool,
     budget_bits: i32,
     enc: &mut EcEnc,
@@ -44,14 +45,14 @@ pub fn quant_coarse_energy(
     let prob_model = &E_PROB_MODEL_LM3[usize::from(intra)];
 
     let mut prev = 0.0f32;
-    for i in 0..NB_EBANDS {
+    for i in 0..end {
         let x = band_e[i];
         let old_e = old_band_e[i].max(-9.0);
         let f = x - alpha * old_e - prev;
         let mut qi = (f + 0.5).floor() as i32;
 
         let tell = enc.tell();
-        let bits_left = budget_bits - tell - 3 * ((NB_EBANDS - i) as i32);
+        let bits_left = budget_bits - tell - 3 * ((end - i) as i32);
         if i != 0 && bits_left < 30 {
             if bits_left < 24 {
                 qi = qi.min(1);
@@ -88,10 +89,11 @@ pub fn quant_fine_energy(
     old_band_e: &mut [f32; NB_EBANDS],
     error: &mut [f32; NB_EBANDS],
     fine_quant: &[i32; NB_EBANDS],
+    end: usize,
     enc: &mut EcEnc,
 ) {
     let max_bits = (enc.storage() as i32) * 8;
-    for i in 0..NB_EBANDS {
+    for i in 0..end {
         let fq = fine_quant[i];
         if fq <= 0 {
             continue;
@@ -116,11 +118,12 @@ pub fn quant_energy_finalise(
     error: &mut [f32; NB_EBANDS],
     fine_quant: &[i32; NB_EBANDS],
     fine_priority: &[i32; NB_EBANDS],
+    end: usize,
     mut bits_left: i32,
     enc: &mut EcEnc,
 ) {
     for prio in 0..2 {
-        for i in 0..NB_EBANDS {
+        for i in 0..end {
             if bits_left < 1 {
                 break;
             }
@@ -138,16 +141,16 @@ pub fn quant_energy_finalise(
 }
 
 /// Bit-exact port of RFC 6716 `clt_compute_allocation` + `interp_bits2pulses`
-/// for `LM = 3`, mono (`C = 1`), `start = 0`, `end = 21`, `offsets = 0`.
+/// for `LM = 3`, mono (`C = 1`), `start = 0`, `end` (19 for SWB, 21 for FB), `offsets = 0`.
 pub fn compute_allocation(
     mut total: i32,
     cap: &[i32; NB_EBANDS],
+    end: usize,
     alloc_trim: i32,
     enc: &mut EcEnc,
 ) -> AllocationResult {
     let c = 1i32;
     let start = 0usize;
-    let end = NB_EBANDS;
     let lm = LM as i32;
     let alloc_floor = c << BITRES;
 
@@ -375,13 +378,14 @@ pub fn compute_allocation(
     }
 }
 
-/// Computes the 21 log2 band energies (`band_e`) and normalizes `mdct[0..800]` per band.
+/// Computes log2 band energies (`band_e[0..end]`) and normalizes `mdct` per band.
 pub fn compute_band_energies_and_normalize(
     mdct: &mut [f32; 960],
     band_e: &mut [f32; NB_EBANDS],
+    end: usize,
 ) -> bool {
     let mut total_energy = 0.0f32;
-    for i in 0..NB_EBANDS {
+    for i in 0..end {
         let start = EBAND5MS[i] << LM;
         let end = EBAND5MS[i + 1] << LM;
         let mut sum = 1e-15f32;

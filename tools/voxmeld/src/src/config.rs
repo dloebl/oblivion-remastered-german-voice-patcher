@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LANGUAGE: &str = "german";
-pub const DEFAULT_OPUS_BITRATE: &str = "96k";
+pub const DEFAULT_OPUS_BITRATE: &str = "64k";
 pub const DEFAULT_OPUS_GAIN_DB: &str = "-4.6";
 pub const ENGLISH_DLC_SIZE_BYTES: u64 = 4_018_605;
 

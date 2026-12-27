@@ -44,7 +44,7 @@ impl NativeEncoder {
 fn parse_bitrate(s: &str) -> Result<u32, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Ok(96_000);
+        return Ok(64_000);
     }
     let lower = trimmed.to_ascii_lowercase();
     let (num_str, mult) = if let Some(prefix) = lower.strip_suffix('k') {
