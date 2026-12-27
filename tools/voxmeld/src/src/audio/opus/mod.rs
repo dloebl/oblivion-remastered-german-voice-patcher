@@ -83,46 +83,74 @@ impl CeltEncoder {
     }
 
     /// Encodes one 960-sample (20 ms at 48 kHz) mono `f32` frame into a raw RFC 6716 Opus packet
-    /// of length `target_bytes` (including the 1-byte TOC header).
+    /// using short silence packets (4 bytes) and band-adaptive VBR around `target_bytes`.
     pub fn encode_frame(&mut self, pcm_960: &[f32; FRAME_SIZE], target_bytes: usize) -> Vec<u8> {
-        let payload_bytes = target_bytes.max(16) - 1;
         let end = self.bandwidth.end_band();
         let toc = self.bandwidth.toc_byte();
 
-        // 1. Pre-emphasis filter: y[n] = x[n] - 0.85 * x[n-1], building 1080-sample MDCT input
+        // 1. Pre-emphasis filter + frame RMS (used for true-silence detection below -58 dBFS)
         let mut mdct_in = [0.0f32; FRAME_SIZE + OVERLAP];
         mdct_in[..OVERLAP].copy_from_slice(&self.overlap_buf);
         let mut mem = self.preemph_mem;
+        let mut sum_sq = 0.0f32;
         for i in 0..FRAME_SIZE {
             let x = pcm_960[i];
+            sum_sq += x * x;
             mdct_in[OVERLAP + i] = x - CELT_PREEMPH * mem;
             mem = x;
         }
         self.preemph_mem = mem;
         self.overlap_buf
             .copy_from_slice(&mdct_in[FRAME_SIZE..FRAME_SIZE + OVERLAP]);
+        let frame_rms = (sum_sq / (FRAME_SIZE as f32)).sqrt();
 
         // 2. Forward 960-point CELT MDCT
         let mut mdct_out = [0.0f32; FRAME_SIZE];
         celt_mdct_960(&mdct_in, &mut mdct_out);
 
+        // Compute low (0-4 kHz) vs high (4-12 kHz) spectral energy before normalization for VBR.
+        let mut low_e = 0.0f32;
+        let mut high_e = 0.0f32;
+        let high_start = 13.min(end);
+        for b in 0..end {
+            let s = EBAND5MS[b] << LM;
+            let e = EBAND5MS[b + 1] << LM;
+            let mut bsum = 0.0f32;
+            for &v in &mdct_out[s..e] {
+                bsum += v * v;
+            }
+            if b < high_start {
+                low_e += bsum;
+            } else {
+                high_e += bsum;
+            }
+        }
+        let hf_ratio = high_e / (low_e + high_e + 1e-12);
+
         // 3. Band energies & per-band unit normalization
         let mut band_e = [0.0f32; NB_EBANDS];
-        let is_silence = compute_band_energies_and_normalize(&mut mdct_out, &mut band_e, end);
+        let is_silence =
+            frame_rms < 1.2e-3 || compute_band_energies_and_normalize(&mut mdct_out, &mut band_e, end);
 
-        let mut enc = EcEnc::new(payload_bytes);
-        let total_bits = (payload_bytes as i32) * 8;
-
-        // 4. Silence flag (1 bit, logp = 15)
+        // 4. Short silence packet (4 bytes: 1B TOC + 3B range-coded silence flag)
         if is_silence {
+            let mut enc = EcEnc::new(3);
             enc.enc_bit_logp(1, 15);
             self.old_band_e.fill(-9.0);
             self.frame_count += 1;
-            let mut pkt = vec![0u8; 1 + payload_bytes];
+            let mut pkt = [0u8; 4];
             pkt[0] = toc;
             enc.done_into(&mut pkt[1..]);
-            return pkt;
+            return pkt.to_vec();
         }
+
+        // RMS & spectral-complexity adaptive VBR:
+        // quiet decay frames and pure low-frequency vowels use fewer bytes;
+        // bright sibilants/consonants (high 4-12 kHz energy) get up to 110% of target_bytes.
+        let frame_bytes = compute_vbr_frame_bytes(frame_rms, hf_ratio, target_bytes);
+        let payload_bytes = frame_bytes.max(16) - 1;
+        let mut enc = EcEnc::new(payload_bytes);
+        let total_bits = (payload_bytes as i32) * 8;
         enc.enc_bit_logp(0, 15);
 
         // 5. Postfilter flag (disabled = 0, logp = 1) - only coded if total_bits - tell >= 16
@@ -291,6 +319,32 @@ impl CeltEncoder {
         validate_wem(&wem)?;
         Ok(wem)
     }
+}
+
+/// Computes a perceptually calibrated VBR frame byte budget around `target_bytes` from
+/// frame RMS (`frame_rms`) and high-frequency energy ratio (`hf_ratio` = 4-12 kHz / 0-12 kHz).
+/// - Quiet decay/breath (`rms < 0.01`, < -40 dBFS): ~52% of `target_bytes` (floor 48 B).
+/// - Pure low-frequency vowels (`hf_ratio < 0.08`): ~68% of `target_bytes`.
+/// - Mixed speech (`hf_ratio 0.08..0.45`): smoothly scales 68%..95%.
+/// - Bright sibilants/consonants (`hf_ratio > 0.45`): boosts up to 110% of `target_bytes`.
+fn compute_vbr_frame_bytes(frame_rms: f32, hf_ratio: f32, target_bytes: usize) -> usize {
+    let mut scale = if hf_ratio < 0.08 {
+        0.68
+    } else if hf_ratio < 0.45 {
+        0.68 + ((hf_ratio - 0.08) / 0.37) * 0.27
+    } else {
+        0.95 + (((hf_ratio - 0.45) / 0.55).min(1.0)) * 0.15
+    };
+
+    // Gently scale down very quiet frames (-58 dBFS .. -40 dBFS)
+    if frame_rms < 0.01 {
+        let t = ((frame_rms - 1.2e-3) / (0.01 - 1.2e-3)).clamp(0.0, 1.0);
+        scale *= 0.65 + 0.35 * t;
+    }
+
+    let min_b = (target_bytes / 2).max(48);
+    let max_b = ((target_bytes * 112) / 100).clamp(min_b, 1275);
+    ((target_bytes as f32) * scale).round().clamp(min_b as f32, max_b as f32) as usize
 }
 
 #[cfg(test)]

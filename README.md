@@ -11,14 +11,14 @@ https://discord.gg/TVfn6xkBhB
 # Requirements
 - Windows
 - Oblivion Remastered and the original German version of Oblivion installed locally
-- About 8.5 GB of free storage (`~3.5 GB` `.bsa` + `~4.0 GB` `.pak` at default `64k` SWB + `~0.6 GB` facial `.ucas`)
+- About 7 GB of free storage (`~3.5 GB` `.bsa` + `~2.7 GB` `.pak` at default `64k` SWB VBR + `~0.6 GB` facial `.ucas`)
 
 # Audio settings
 Optional, configurable in `config\settings.txt` or via CLI flags:
 
 | Setting | CLI Flag | Default | Meaning |
 | --- | --- | --- | --- |
-| `OPUS_BITRATE` | `-bitrate` | `64k` | Opus target bitrate (Superwideband 0–12 kHz). Sources are 64 kbit/s mono MP3 with 99.6% energy below 12 kHz (`48k` ≈ 3.1 GB, `64k` ≈ 4.0 GB, `72k` ≈ 4.4 GB, `96k` ≈ 5.8 GB) |
+| `OPUS_BITRATE` | `-bitrate` | `64k` | Opus target bitrate (Superwideband 0–12 kHz, VBR + 4-byte silence frames). Sources are 64 kbit/s mono MP3 with 99.6% energy below 12 kHz (`64k` VBR ≈ 2.7 GB, `72k` VBR ≈ 3.0 GB) |
 | `OPUS_GAIN_DB` | `-gain` | `-4.6` | Level correction. German Oblivion runs ~+4.75 dB louder than the Remaster while BNK volumes match English levels. Set to `0` to keep original loudness |
 | `GENERATE_FACIAL` | `-no-facial` | `true` | Generates German facial animations / lipsync (`.utoc`/`.ucas`/`.pak`) directly from the original `.lip` files. Set to `false` or pass `-no-facial` to skip |
 | — | `-workers` | CPU count | Number of parallel encoding workers |
