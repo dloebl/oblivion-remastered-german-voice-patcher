@@ -419,80 +419,479 @@ impl BitWriter {
     }
 }
 
-/// Compresses `src` into a standard RFC 1950 Zlib stream (LZ77 + Fixed Huffman DEFLATE).
-pub fn compress_zlib(src: &[u8]) -> Vec<u8> {
-    let mut bw = BitWriter::new(src.len() + 16);
-    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x9C (default level, checksum ok)
-    bw.out.push(0x78);
-    bw.out.push(0x9C);
+/// LZ77 token buffered for two-pass Dynamic/Fixed Huffman DEFLATE encoding.
+#[derive(Clone, Copy)]
+enum Token {
+    Lit(u8),
+    Match { len: u16, dist: u16 },
+}
 
-    // Single final block with Fixed Huffman (BFINAL=1, BTYPE=01)
-    bw.write_bits(1, 1);
-    bw.write_bits(1, 2);
+#[inline]
+fn len_to_idx(len: usize) -> usize {
+    LEN_BASE
+        .iter()
+        .rposition(|&b| usize::from(b) <= len)
+        .unwrap()
+}
 
-    const HASH_SIZE: usize = 1 << 15;
-    let mut head = vec![u32::MAX; HASH_SIZE];
-    let mut pos = 0usize;
+#[inline]
+fn dist_to_idx(dist: usize) -> usize {
+    DIST_BASE
+        .iter()
+        .rposition(|&b| usize::from(b) <= dist)
+        .unwrap()
+}
 
-    while pos < src.len() {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
+/// Builds canonical Huffman code lengths for `freqs`, strictly limited to `max_bits`
+/// and guaranteed to satisfy Kraft's inequality (`sum(2^(max_bits - len)) == 2^max_bits`).
+fn build_huffman_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
+    let n = freqs.len();
+    let mut lens = vec![0u8; n];
+    let mut active: Vec<(u32, usize)> = freqs
+        .iter()
+        .enumerate()
+        .filter(|&(_, &f)| f > 0)
+        .map(|(i, &f)| (f, i))
+        .collect();
 
-        if pos + 3 <= src.len() {
-            let h = (((usize::from(src[pos]) << 10)
-                ^ (usize::from(src[pos + 1]) << 5)
-                ^ usize::from(src[pos + 2]))
-                & (HASH_SIZE - 1)) as usize;
-            let prev = head[h];
-            head[h] = pos as u32;
+    if active.is_empty() {
+        return lens;
+    }
+    if active.len() == 1 {
+        lens[active[0].1] = 1;
+        return lens;
+    }
 
-            if prev != u32::MAX {
-                let p = prev as usize;
-                let dist = pos - p;
-                if dist > 0 && dist <= 32768 {
-                    let max_l = (src.len() - pos).min(258);
-                    let mut l = 0usize;
-                    while l < max_l && src[p + l] == src[pos + l] {
-                        l += 1;
-                    }
-                    if l >= 3 {
-                        best_len = l;
-                        best_dist = dist;
-                    }
-                }
+    // Standard Huffman tree construction over at most 286 symbols.
+    // Nodes 0..n are leaves; internal nodes are n..
+    let mut nodes: Vec<(u64, usize, usize)> = Vec::with_capacity(active.len() * 2);
+    let mut heap: Vec<(u64, usize)> = Vec::with_capacity(active.len());
+    for &(f, sym) in &active {
+        let id = nodes.len();
+        nodes.push((u64::from(f), sym, usize::MAX));
+        heap.push((u64::from(f), id));
+    }
+
+    while heap.len() > 1 {
+        // Pop two smallest weight nodes.
+        let mut min1 = 0;
+        for i in 1..heap.len() {
+            if heap[i].0 < heap[min1].0 {
+                min1 = i;
             }
         }
+        let (w1, id1) = heap.swap_remove(min1);
 
-        if best_len >= 3 {
-            let lidx = LEN_BASE
-                .iter()
-                .rposition(|&b| usize::from(b) <= best_len)
-                .unwrap();
-            bw.write_fixed_lit(257 + lidx as u16);
-            let lextra = u32::from(LEN_EXTRA[lidx]);
-            if lextra > 0 {
-                bw.write_bits((best_len - usize::from(LEN_BASE[lidx])) as u32, lextra);
+        let mut min2 = 0;
+        for i in 1..heap.len() {
+            if heap[i].0 < heap[min2].0 {
+                min2 = i;
             }
+        }
+        let (w2, id2) = heap.swap_remove(min2);
 
-            let didx = DIST_BASE
-                .iter()
-                .rposition(|&b| usize::from(b) <= best_dist)
-                .unwrap();
-            bw.write_fixed_dist(didx as u32);
-            let dextra = u32::from(DIST_EXTRA[didx]);
-            if dextra > 0 {
-                bw.write_bits((best_dist - usize::from(DIST_BASE[didx])) as u32, dextra);
+        let parent = nodes.len();
+        nodes.push((w1 + w2, id1, id2));
+        heap.push((w1 + w2, parent));
+    }
+
+    // Compute depths via DFS from root.
+    let root = heap[0].1;
+    let mut stack = vec![(root, 0u8)];
+    let mut overflow = false;
+    while let Some((id, depth)) = stack.pop() {
+        let (_, left, right) = nodes[id];
+        if right == usize::MAX {
+            let d = depth.max(1);
+            if d > max_bits {
+                overflow = true;
             }
-
-            pos += best_len;
+            lens[left] = d.min(max_bits);
         } else {
-            bw.write_fixed_lit(u16::from(src[pos]));
-            pos += 1;
+            stack.push((left, depth + 1));
+            stack.push((right, depth + 1));
         }
     }
 
+    if overflow {
+        // Enforce Kraft's inequality after clamping to `max_bits`.
+        // Sort active symbols by (length ascending, freq descending).
+        active.sort_by(|a, b| lens[a.1].cmp(&lens[b.1]).then_with(|| b.0.cmp(&a.0)));
+        let max_kraft: i64 = 1i64 << max_bits;
+        let mut kraft: i64 = active
+            .iter()
+            .map(|&(_, sym)| 1i64 << (max_bits - lens[sym]))
+            .sum();
+
+        // If overfull (kraft > max_kraft), lengthen the longest symbols < max_bits.
+        while kraft > max_kraft {
+            let mut changed = false;
+            for &(_, sym) in active.iter().rev() {
+                if lens[sym] < max_bits {
+                    let old_w = 1i64 << (max_bits - lens[sym]);
+                    lens[sym] += 1;
+                    let new_w = 1i64 << (max_bits - lens[sym]);
+                    kraft -= old_w - new_w;
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // If underfull (kraft < max_kraft), shorten symbols where possible without exceeding max_kraft.
+        while kraft < max_kraft {
+            let mut changed = false;
+            for &(_, sym) in &active {
+                if lens[sym] > 1 {
+                    let gain = 1i64 << (max_bits - lens[sym]);
+                    if kraft + gain <= max_kraft {
+                        lens[sym] -= 1;
+                        kraft += gain;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    lens
+}
+
+/// Assigns bit-reversed canonical DEFLATE Huffman codes from code lengths.
+fn assign_canonical_codes(lens: &[u8]) -> Vec<(u32, u8)> {
+    let mut bl_count = [0u32; 16];
+    for &l in lens {
+        if l > 0 {
+            bl_count[usize::from(l)] += 1;
+        }
+    }
+    let mut next_code = [0u32; 16];
+    let mut code = 0u32;
+    for bits in 1..=15 {
+        code = (code + bl_count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    let mut out = vec![(0u32, 0u8); lens.len()];
+    for (sym, &l) in lens.iter().enumerate() {
+        if l > 0 {
+            let c = next_code[usize::from(l)];
+            next_code[usize::from(l)] += 1;
+            let rev = c.reverse_bits() >> (32 - u32::from(l));
+            out[sym] = (rev, l);
+        }
+    }
+    out
+}
+
+/// RLE-encodes code lengths using RFC 1951 symbols 0..=18.
+fn rle_encode_lengths(lengths: &[u8]) -> Vec<(u8, u8, u8)> {
+    // Returns (sym, extra_bits_val, extra_bits_count)
+    let mut out = Vec::with_capacity(lengths.len());
+    let mut i = 0;
+    while i < lengths.len() {
+        let v = lengths[i];
+        let mut run = 1usize;
+        while i + run < lengths.len() && lengths[i + run] == v {
+            run += 1;
+        }
+        if v == 0 {
+            let mut rem = run;
+            while rem >= 11 {
+                let take = rem.min(138);
+                out.push((18, (take - 11) as u8, 7));
+                rem -= take;
+            }
+            if rem >= 3 {
+                out.push((17, (rem - 3) as u8, 3));
+                rem = 0;
+            }
+            while rem > 0 {
+                out.push((0, 0, 0));
+                rem -= 1;
+            }
+        } else {
+            out.push((v, 0, 0));
+            let mut rem = run - 1;
+            while rem >= 3 {
+                let take = rem.min(6);
+                out.push((16, (take - 3) as u8, 2));
+                rem -= take;
+            }
+            while rem > 0 {
+                out.push((v, 0, 0));
+                rem -= 1;
+            }
+        }
+        i += run;
+    }
+    out
+}
+
+fn encode_fixed_block(tokens: &[Token]) -> Vec<u8> {
+    let mut bw = BitWriter::new(tokens.len() + 16);
+    bw.out.push(0x78);
+    bw.out.push(0x9C);
+    bw.write_bits(1, 1); // BFINAL=1
+    bw.write_bits(1, 2); // BTYPE=01 (Fixed Huffman)
+    for &tok in tokens {
+        match tok {
+            Token::Lit(b) => bw.write_fixed_lit(u16::from(b)),
+            Token::Match { len, dist } => {
+                let lidx = len_to_idx(usize::from(len));
+                bw.write_fixed_lit(257 + lidx as u16);
+                let lextra = u32::from(LEN_EXTRA[lidx]);
+                if lextra > 0 {
+                    bw.write_bits((usize::from(len) - usize::from(LEN_BASE[lidx])) as u32, lextra);
+                }
+                let didx = dist_to_idx(usize::from(dist));
+                bw.write_fixed_dist(didx as u32);
+                let dextra = u32::from(DIST_EXTRA[didx]);
+                if dextra > 0 {
+                    bw.write_bits((usize::from(dist) - usize::from(DIST_BASE[didx])) as u32, dextra);
+                }
+            }
+        }
+    }
     bw.write_fixed_lit(256); // EOB
-    let mut out = bw.finish();
+    bw.finish()
+}
+
+fn encode_dynamic_block(tokens: &[Token]) -> Vec<u8> {
+    let mut lit_freqs = [0u32; 286];
+    let mut dist_freqs = [0u32; 30];
+    lit_freqs[256] = 1; // EOB
+    for &tok in tokens {
+        match tok {
+            Token::Lit(b) => lit_freqs[usize::from(b)] += 1,
+            Token::Match { len, dist } => {
+                lit_freqs[257 + len_to_idx(usize::from(len))] += 1;
+                dist_freqs[dist_to_idx(usize::from(dist))] += 1;
+            }
+        }
+    }
+    // RFC 1951 requires at least 1 distance code length >= 1.
+    if dist_freqs.iter().all(|&f| f == 0) {
+        dist_freqs[0] = 1;
+    }
+
+    let lit_lens = build_huffman_lengths(&lit_freqs, 15);
+    let dist_lens = build_huffman_lengths(&dist_freqs, 15);
+    let lit_codes = assign_canonical_codes(&lit_lens);
+    let dist_codes = assign_canonical_codes(&dist_lens);
+
+    let mut hlit = 286usize;
+    while hlit > 257 && lit_lens[hlit - 1] == 0 {
+        hlit -= 1;
+    }
+    let mut hdist = 30usize;
+    while hdist > 1 && dist_lens[hdist - 1] == 0 {
+        hdist -= 1;
+    }
+
+    let mut combined = Vec::with_capacity(hlit + hdist);
+    combined.extend_from_slice(&lit_lens[..hlit]);
+    combined.extend_from_slice(&dist_lens[..hdist]);
+    let rle = rle_encode_lengths(&combined);
+
+    let mut cl_freqs = [0u32; 19];
+    for &(sym, _, _) in &rle {
+        cl_freqs[usize::from(sym)] += 1;
+    }
+    let cl_lens = build_huffman_lengths(&cl_freqs, 7);
+    let cl_codes = assign_canonical_codes(&cl_lens);
+
+    let mut hclen = 19usize;
+    while hclen > 4 && cl_lens[CL_ORDER[hclen - 1]] == 0 {
+        hclen -= 1;
+    }
+
+    let mut bw = BitWriter::new(tokens.len() + 64);
+    bw.out.push(0x78);
+    bw.out.push(0x9C);
+    bw.write_bits(1, 1); // BFINAL=1
+    bw.write_bits(2, 2); // BTYPE=10 (Dynamic Huffman)
+    bw.write_bits((hlit - 257) as u32, 5);
+    bw.write_bits((hdist - 1) as u32, 5);
+    bw.write_bits((hclen - 4) as u32, 4);
+
+    for &idx in &CL_ORDER[..hclen] {
+        bw.write_bits(u32::from(cl_lens[idx]), 3);
+    }
+    for &(sym, extra_val, extra_bits) in &rle {
+        let (code, bits) = cl_codes[usize::from(sym)];
+        bw.write_bits(code, u32::from(bits));
+        if extra_bits > 0 {
+            bw.write_bits(u32::from(extra_val), u32::from(extra_bits));
+        }
+    }
+
+    for &tok in tokens {
+        match tok {
+            Token::Lit(b) => {
+                let (code, bits) = lit_codes[usize::from(b)];
+                bw.write_bits(code, u32::from(bits));
+            }
+            Token::Match { len, dist } => {
+                let lidx = len_to_idx(usize::from(len));
+                let (lcode, lbits) = lit_codes[257 + lidx];
+                bw.write_bits(lcode, u32::from(lbits));
+                let lextra = u32::from(LEN_EXTRA[lidx]);
+                if lextra > 0 {
+                    bw.write_bits((usize::from(len) - usize::from(LEN_BASE[lidx])) as u32, lextra);
+                }
+                let didx = dist_to_idx(usize::from(dist));
+                let (dcode, dbits) = dist_codes[didx];
+                bw.write_bits(dcode, u32::from(dbits));
+                let dextra = u32::from(DIST_EXTRA[didx]);
+                if dextra > 0 {
+                    bw.write_bits((usize::from(dist) - usize::from(DIST_BASE[didx])) as u32, dextra);
+                }
+            }
+        }
+    }
+    let (eob_code, eob_bits) = lit_codes[256];
+    bw.write_bits(eob_code, u32::from(eob_bits));
+    bw.finish()
+}
+
+/// Compresses `src` into a standard RFC 1950 Zlib stream using hash-chain LZ77,
+/// lazy matching, and Dynamic Huffman DEFLATE (automatically choosing the smaller
+/// of Dynamic vs. Fixed Huffman).
+pub fn compress_zlib(src: &[u8]) -> Vec<u8> {
+    const HASH_SIZE: usize = 1 << 15;
+    const WIN_MASK: usize = 0x7FFF;
+    const MAX_CHAIN: usize = 16;
+
+    let mut head = vec![u32::MAX; HASH_SIZE];
+    let mut prev = vec![u32::MAX; 1 << 15];
+    let mut tokens: Vec<Token> = Vec::with_capacity(src.len() / 2 + 16);
+
+    #[inline]
+    fn hash3(src: &[u8], pos: usize) -> usize {
+        (((usize::from(src[pos]) << 10)
+            ^ (usize::from(src[pos + 1]) << 5)
+            ^ usize::from(src[pos + 2]))
+            & (HASH_SIZE - 1)) as usize
+    }
+
+    let insert = |pos: usize, head: &mut [u32], prev: &mut [u32]| -> u32 {
+        let h = hash3(src, pos);
+        let p = head[h];
+        prev[pos & WIN_MASK] = p;
+        head[h] = pos as u32;
+        p
+    };
+
+    let find_match = |pos: usize, mut cur: u32, prev: &[u32]| -> (usize, usize) {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let max_l = (src.len() - pos).min(258);
+        if max_l < 3 {
+            return (0, 0);
+        }
+        let mut steps = 0usize;
+        while cur != u32::MAX && steps < MAX_CHAIN {
+            let p = cur as usize;
+            if p >= pos {
+                break;
+            }
+            let dist = pos - p;
+            if dist > 32768 {
+                break;
+            }
+            // Quick reject on first byte and current best_len byte.
+            if src[p] == src[pos]
+                && (best_len < 3 || (best_len < max_l && src[p + best_len] == src[pos + best_len]))
+            {
+                let mut l = 1usize;
+                while l < max_l && src[p + l] == src[pos + l] {
+                    l += 1;
+                }
+                if l >= 3 && l > best_len {
+                    best_len = l;
+                    best_dist = dist;
+                    if best_len >= 128 {
+                        break;
+                    }
+                }
+            }
+            let next = prev[p & WIN_MASK];
+            if next >= cur {
+                break;
+            }
+            cur = next;
+            steps += 1;
+        }
+        (best_len, best_dist)
+    };
+
+    let mut pos = 0usize;
+    while pos < src.len() {
+        if pos + 3 <= src.len() {
+            let p0 = insert(pos, &mut head, &mut prev);
+            let (best_len, best_dist) = find_match(pos, p0, &prev);
+
+            if best_len >= 3 {
+                // Lazy matching: check if pos + 1 yields a strictly better match (>= best_len + 2).
+                let mut inserted_next = false;
+                if best_len < 32 && pos + 4 <= src.len() {
+                    let p1 = insert(pos + 1, &mut head, &mut prev);
+                    inserted_next = true;
+                    let (next_len, next_dist) = find_match(pos + 1, p1, &prev);
+                    if next_len >= best_len + 2 {
+                        tokens.push(Token::Lit(src[pos]));
+                        tokens.push(Token::Match {
+                            len: next_len as u16,
+                            dist: next_dist as u16,
+                        });
+                        let end = pos + 1 + next_len;
+                        let mut k = pos + 2;
+                        let limit = end.min(src.len().saturating_sub(2)).min(pos + 1 + 16);
+                        while k < limit {
+                            insert(k, &mut head, &mut prev);
+                            k += 1;
+                        }
+                        pos = end;
+                        continue;
+                    }
+                }
+
+                tokens.push(Token::Match {
+                    len: best_len as u16,
+                    dist: best_dist as u16,
+                });
+                let end = pos + best_len;
+                let mut k = if inserted_next { pos + 2 } else { pos + 1 };
+                let limit = end.min(src.len().saturating_sub(2)).min(pos + 16);
+                while k < limit {
+                    insert(k, &mut head, &mut prev);
+                    k += 1;
+                }
+                pos = end;
+                continue;
+            }
+        }
+        tokens.push(Token::Lit(src[pos]));
+        pos += 1;
+    }
+
+    let mut out = if tokens.len() >= 48 {
+        let dyn_buf = encode_dynamic_block(&tokens);
+        let fix_buf = encode_fixed_block(&tokens);
+        if dyn_buf.len() < fix_buf.len() {
+            dyn_buf
+        } else {
+            fix_buf
+        }
+    } else {
+        encode_fixed_block(&tokens)
+    };
     out.extend_from_slice(&adler32(src).to_be_bytes());
     out
 }
