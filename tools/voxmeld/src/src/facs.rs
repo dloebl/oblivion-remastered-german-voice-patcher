@@ -247,96 +247,100 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     let w_vis = ch[15].clamp(0.0, 1.2);
 
     // 0: Aah (open vowel)
-    o[JAW_OPEN] += aah * 0.55;
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, aah * 0.35);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, aah * 0.15);
+    o[JAW_OPEN] = o[JAW_OPEN].max(aah * 0.44);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, aah * 0.22);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, aah * 0.11);
 
     // 1: BigAah (wide open vowel)
-    o[JAW_OPEN] += big_aah * 0.85;
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, big_aah * 0.50);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, big_aah * 0.25);
+    o[JAW_OPEN] = o[JAW_OPEN].max(big_aah * 0.56);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, big_aah * 0.28);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, big_aah * 0.15);
 
     // 2: BMP (bilabial closure: B, M, P)
-    add_quad(&mut o, TOGETHER_DL, TOGETHER_DR, TOGETHER_UL, TOGETHER_UR, bmp * 0.85);
-    add_lr(&mut o, PRESS_DL, PRESS_DR, bmp * 0.55);
-    add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, bmp * 0.25);
+    add_quad(&mut o, TOGETHER_DL, TOGETHER_DR, TOGETHER_UL, TOGETHER_UR, bmp * 0.80);
+    add_lr(&mut o, PRESS_DL, PRESS_DR, bmp * 0.50);
+    add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, bmp * 0.22);
 
     // 3: ChJSh (post-alveolar: Ch, J, Sh)
-    o[JAW_OPEN] += chjsh * 0.22;
-    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, chjsh * 0.65);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, chjsh * 0.20);
+    o[JAW_OPEN] = o[JAW_OPEN].max(chjsh * 0.20);
+    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, chjsh * 0.48);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, chjsh * 0.14);
 
     // 4: DST (alveolar: D, S, T)
-    o[JAW_OPEN] += dst * 0.18;
-    add_lr(&mut o, STRETCH_L, STRETCH_R, dst * 0.35);
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, dst * 0.22);
-    o[TONGUE_TIP_UP] += dst * 0.50;
+    o[JAW_OPEN] = o[JAW_OPEN].max(dst * 0.16);
+    add_lr(&mut o, STRETCH_L, STRETCH_R, dst * 0.30);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, dst * 0.14);
+    o[TONGUE_TIP_UP] += dst * 0.45;
 
     // 5: Eee (spread high front vowel)
-    o[JAW_OPEN] += eee * 0.20;
-    add_lr(&mut o, CORNER_PULL_L, CORNER_PULL_R, eee * 0.60);
-    add_lr(&mut o, STRETCH_L, STRETCH_R, eee * 0.55);
-    add_lr(&mut o, LIPS_PULL_DL, LIPS_PULL_DR, eee * 0.35);
+    o[JAW_OPEN] = o[JAW_OPEN].max(eee * 0.18);
+    add_lr(&mut o, CORNER_PULL_L, CORNER_PULL_R, eee * 0.48);
+    add_lr(&mut o, STRETCH_L, STRETCH_R, eee * 0.45);
+    add_lr(&mut o, LIPS_PULL_DL, LIPS_PULL_DR, eee * 0.28);
 
     // 6: Eh (mid front vowel)
-    o[JAW_OPEN] += eh * 0.38;
-    add_lr(&mut o, CORNER_PULL_L, CORNER_PULL_R, eh * 0.30);
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, eh * 0.25);
+    o[JAW_OPEN] = o[JAW_OPEN].max(eh * 0.32);
+    add_lr(&mut o, CORNER_PULL_L, CORNER_PULL_R, eh * 0.25);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, eh * 0.16);
 
     // 7: FV (labiodental: F, V)
-    o[JAW_OPEN] += fv * 0.12;
-    add_lr(&mut o, LOWER_BITE_L, LOWER_BITE_R, fv * 0.80);
-    add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, fv * 0.50);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, fv * 0.30);
+    o[JAW_OPEN] = o[JAW_OPEN].max(fv * 0.11);
+    add_lr(&mut o, LOWER_BITE_L, LOWER_BITE_R, fv * 0.65);
+    add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, fv * 0.42);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, fv * 0.20);
 
     // 8: I (short I)
-    o[JAW_OPEN] += i_vis * 0.28;
-    add_lr(&mut o, CORNER_PULL_L, CORNER_PULL_R, i_vis * 0.35);
-    add_lr(&mut o, STRETCH_L, STRETCH_R, i_vis * 0.30);
+    o[JAW_OPEN] = o[JAW_OPEN].max(i_vis * 0.24);
+    add_lr(&mut o, CORNER_PULL_L, CORNER_PULL_R, i_vis * 0.28);
+    add_lr(&mut o, STRETCH_L, STRETCH_R, i_vis * 0.26);
 
     // 9: K (velar: K, G)
-    o[JAW_OPEN] += k_vis * 0.32;
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, k_vis * 0.20);
-    o[TONGUE_UP] += k_vis * 0.55;
+    o[JAW_OPEN] = o[JAW_OPEN].max(k_vis * 0.28);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, k_vis * 0.14);
+    o[TONGUE_UP] += k_vis * 0.50;
 
     // 10: N (alveolar nasal: N, L)
-    o[JAW_OPEN] += n_vis * 0.22;
-    o[TONGUE_TIP_UP] += n_vis * 0.65;
-    add_lr(&mut o, LIPS_PULL_DL, LIPS_PULL_DR, n_vis * 0.15);
+    o[JAW_OPEN] = o[JAW_OPEN].max(n_vis * 0.20);
+    o[TONGUE_TIP_UP] += n_vis * 0.58;
+    add_lr(&mut o, LIPS_PULL_DL, LIPS_PULL_DR, n_vis * 0.12);
 
     // 11: Oh (rounded mid-back vowel)
-    o[JAW_OPEN] += oh * 0.45;
-    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, oh * 0.70);
-    add_quad(&mut o, PURSE_DL, PURSE_DR, PURSE_UL, PURSE_UR, oh * 0.35);
+    o[JAW_OPEN] = o[JAW_OPEN].max(oh * 0.38);
+    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, oh * 0.52);
+    add_quad(&mut o, PURSE_DL, PURSE_DR, PURSE_UL, PURSE_UR, oh * 0.28);
 
     // 12: OohQ (tight rounded vowel)
-    o[JAW_OPEN] += ooh_q * 0.22;
-    add_quad(&mut o, PURSE_DL, PURSE_DR, PURSE_UL, PURSE_UR, ooh_q * 0.80);
-    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, ooh_q * 0.55);
+    o[JAW_OPEN] = o[JAW_OPEN].max(ooh_q * 0.20);
+    add_quad(&mut o, PURSE_DL, PURSE_DR, PURSE_UL, PURSE_UR, ooh_q * 0.60);
+    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, ooh_q * 0.40);
 
     // 13: R (rhotic)
-    o[JAW_OPEN] += r_vis * 0.25;
-    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, r_vis * 0.45);
-    o[TONGUE_UP] += r_vis * 0.40;
+    o[JAW_OPEN] = o[JAW_OPEN].max(r_vis * 0.22);
+    add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, r_vis * 0.32);
+    o[TONGUE_UP] += r_vis * 0.38;
 
     // 14: Th (dental fricative)
-    o[JAW_OPEN] += th * 0.22;
-    o[TONGUE_OUT] += th * 0.45;
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, th * 0.20);
+    o[JAW_OPEN] = o[JAW_OPEN].max(th * 0.20);
+    o[TONGUE_OUT] += th * 0.38;
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, th * 0.13);
 
     // 15: W (labial-velar glide)
-    o[JAW_OPEN] += w_vis * 0.18;
-    add_quad(&mut o, PURSE_DL, PURSE_DR, PURSE_UL, PURSE_UR, w_vis * 0.75);
-    add_lr(&mut o, TIGHTEN_DL, TIGHTEN_DR, w_vis * 0.35);
+    o[JAW_OPEN] = o[JAW_OPEN].max(w_vis * 0.16);
+    add_quad(&mut o, PURSE_DL, PURSE_DR, PURSE_UL, PURSE_UR, w_vis * 0.58);
+    add_lr(&mut o, TIGHTEN_DL, TIGHTEN_DR, w_vis * 0.28);
 
-    // Suppress jaw opening slightly when bilabial closure (BMP) is strong
+    // Suppress jaw opening when bilabial closure (BMP) is strong
     if bmp > 0.2 {
-        o[JAW_OPEN] *= (1.0 - bmp * 0.65).max(0.0);
+        o[JAW_OPEN] *= (1.0 - bmp * 0.70).max(0.0);
     }
 
+    // Cap jawOpen to avoid nutcracker gaping on wide-mouth rigs (e.g. Orcs)
+    // while keeping lively speech articulation across all races.
+    o[JAW_OPEN] = o[JAW_OPEN].min(0.48);
+
     // Subtle corner depress on wide jaw opening for natural speech shape
-    if o[JAW_OPEN] > 0.35 {
-        let extra = (o[JAW_OPEN] - 0.35) * 0.25;
+    if o[JAW_OPEN] > 0.28 {
+        let extra = (o[JAW_OPEN] - 0.28) * 0.22;
         add_lr(&mut o, CORNER_DEPRESS_L, CORNER_DEPRESS_R, extra);
     }
 
