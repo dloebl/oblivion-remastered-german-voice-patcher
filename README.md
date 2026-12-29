@@ -5,13 +5,13 @@ https://discord.gg/TVfn6xkBhB
 # Important notes
 - You have to own both Oblivion Remastered as well as the original German version of Oblivion
 - Some voices are still in English. This will be improved in a future version
-- Lipsync animations are generated automatically in Pure Rust from the original German `.lip` files into a UE 5.3 IoStore container (`.utoc`/`.ucas`/`.pak`)
+- Lipsync animations are generated automatically from the original German `.lip` files
 - Further development of this mod will take place here on GitHub and mirrored to Nexus Mods: https://www.nexusmods.com/oblivionremastered/mods/1092
 
 # Requirements
 - Windows
 - Oblivion Remastered and the original German version of Oblivion installed locally
-- About 2.5 GB of free storage (`~80 MB` compact `.bsa` + `~1.5 GB` deduplicated `.pak` at default `64k` SWB VBR + `~0.6 GB` lipsync `.ucas`)
+- About 4 GB of free storage
 
 # Audio settings
 Optional, configurable in `config\settings.txt` or via CLI flags:
@@ -42,14 +42,12 @@ Available phases: `check`, `bsa`, `wem`, `pak`, `lipsync`, `all`, `verify`, `dif
 Additional path overrides: `-backup <dir>`, `-ignore-mismatch`, `-no-lipsync`, `-no-dummy-bsa`, `-pak <file>`, `-baseline <dir>`.
 
 # Open Source credits
-The patcher is built in 100% Safe Rust (`#![forbid(unsafe_code)]`) with zero external dependencies. The following open source references were used for the in-tree implementations. A big thank you to the original authors!
-- RFC 6716 / Xiph.Org Opus (reference for the in-tree CELT Opus encoder): https://github.com/xiph/opus
-- minimp3 (CC0 reference for the in-tree MP3 decoder): https://github.com/lieff/minimp3
-- FFmpeg (reference for the in-tree Bink Audio decoder): https://github.com/FFmpeg/FFmpeg
-- ooz (reference for the in-tree Oodle Kraken decompressor): https://github.com/powzix/ooz
-- BSArch (used for archive verification tests): https://github.com/TES5Edit/TES5Edit/tree/dev/Tools/BSArchive
-
-The following tools also have been very useful during development of this mod:
+The following tools also have been very useful during development of this mod. A big thank you to the original authors!
+- RFC 6716 / Xiph.Org Opus: https://github.com/xiph/opus
+- minimp3: https://github.com/lieff/minimp3
+- FFmpeg: https://github.com/FFmpeg/FFmpeg
+- ooz: https://github.com/powzix/ooz
+- BSArch: https://github.com/TES5Edit/TES5Edit/tree/dev/Tools/BSArchive
 - wwiser: https://github.com/bnnm/wwiser
 - sound2wem: https://github.com/EternalLeo/sound2wem
 - foobar2000: https://www.foobar2000.org/
