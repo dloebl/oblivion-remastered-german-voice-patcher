@@ -286,13 +286,13 @@ fn main() {
                 ProgressBoard::new(&[
                     ("BSA", "Starting..."),
                     ("PAK", "Starting..."),
-                    ("LIPSYNC", "Waiting for PAK..."),
+                    ("LIPSYNC", "Starting..."),
                 ])
             } else {
                 ProgressBoard::new(&[("BSA", "Starting..."), ("PAK", "Starting...")])
             };
 
-            let (bsa_res, pak_res) = std::thread::scope(|s| {
+            let (bsa_res, pak_res, lip_res) = std::thread::scope(|s| {
                 let bsa_handle =
                     s.spawn(|| run_phase_bsa(&cfg, &eng, &mod_root, cli.dummy_bsa, &board, 0));
                 let pak_handle = s.spawn(|| {
@@ -307,6 +307,13 @@ fn main() {
                         1,
                     )
                 });
+                let lip_handle = if do_lipsync {
+                    Some(s.spawn(|| {
+                        facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers, &board, 2)
+                    }))
+                } else {
+                    None
+                };
                 (
                     bsa_handle
                         .join()
@@ -314,6 +321,12 @@ fn main() {
                     pak_handle
                         .join()
                         .unwrap_or_else(|_| Err("PAK thread panicked".to_string())),
+                    lip_handle
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("LIPSYNC thread panicked".to_string()))
+                        })
+                        .unwrap_or(Ok(())),
                 )
             });
             if let Err(e) = bsa_res {
@@ -324,13 +337,9 @@ fn main() {
                 eprintln!("ERROR: PAK phase failed: {e}");
                 process::exit(1);
             }
-            if do_lipsync {
-                if let Err(e) =
-                    facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers, &board, 2)
-                {
-                    eprintln!("ERROR: LIPSYNC phase failed: {e}");
-                    process::exit(1);
-                }
+            if let Err(e) = lip_res {
+                eprintln!("ERROR: LIPSYNC phase failed: {e}");
+                process::exit(1);
             }
             println!("\nALL DONE in {}", fmt_duration(start.elapsed()));
         }
