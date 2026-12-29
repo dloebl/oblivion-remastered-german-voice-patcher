@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +18,7 @@ use voxmeld::crypto::sha1_digest;
 use voxmeld::facial;
 use voxmeld::mapping;
 use voxmeld::pak;
+use voxmeld::progress::{fmt_duration, ProgressBoard};
 use voxmeld::wem::{self, Encoder, NativeEncoder};
 use voxmeld::zlib::compress_zlib;
 
@@ -164,7 +164,7 @@ fn print_usage() {
     println!("  -bitrate <rate>      override OPUS_BITRATE (e.g. 96k)");
     println!("  -gain <dB>           override OPUS_GAIN_DB (e.g. -4.6)");
     println!("  -workers <n>         parallel encode workers for pak/all");
-    println!("  -encoder <mode>      audio encoder backend: native (pure Safe Rust, default)");
+    println!("  -encoder <mode>      audio encoder backend: native (default)");
     println!("  -complexity <0..10>  kept for CLI compatibility (ignored by native encoder)");
     println!("  -pak <file>          path to .pak file (for -phase verify)");
     println!("  -baseline <dir>      path to baseline Mod/BSA directory (for -phase diff-bsa)");
@@ -237,7 +237,8 @@ fn main() {
             );
         }
         "bsa" => {
-            if let Err(e) = run_phase_bsa(&cfg, &eng, &mod_root, cli.dummy_bsa) {
+            let board = ProgressBoard::new(&[("BSA", "Starting...")]);
+            if let Err(e) = run_phase_bsa(&cfg, &eng, &mod_root, cli.dummy_bsa, &board, 0) {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
@@ -255,6 +256,7 @@ fn main() {
             }
         }
         "pak" => {
+            let board = ProgressBoard::new(&[("PAK", "Starting...")]);
             if let Err(e) = run_phase_pak(
                 &cfg,
                 &eng,
@@ -262,20 +264,37 @@ fn main() {
                 cli.workers,
                 &cli.encoder_mode,
                 cli.complexity,
+                &board,
+                0,
             ) {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
         }
         "lipsync" => {
-            if let Err(e) = facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers) {
+            let board = ProgressBoard::new(&[("LIPSYNC", "Starting...")]);
+            if let Err(e) =
+                facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers, &board, 0)
+            {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
         }
         "all" => {
+            let do_lipsync = cfg.generate_lipsync && !cli.no_lipsync;
+            let board = if do_lipsync {
+                ProgressBoard::new(&[
+                    ("BSA", "Starting..."),
+                    ("PAK", "Starting..."),
+                    ("LIPSYNC", "Waiting for PAK..."),
+                ])
+            } else {
+                ProgressBoard::new(&[("BSA", "Starting..."), ("PAK", "Starting...")])
+            };
+
             let (bsa_res, pak_res) = std::thread::scope(|s| {
-                let bsa_handle = s.spawn(|| run_phase_bsa(&cfg, &eng, &mod_root, cli.dummy_bsa));
+                let bsa_handle =
+                    s.spawn(|| run_phase_bsa(&cfg, &eng, &mod_root, cli.dummy_bsa, &board, 0));
                 let pak_handle = s.spawn(|| {
                     run_phase_pak(
                         &cfg,
@@ -284,11 +303,17 @@ fn main() {
                         cli.workers,
                         &cli.encoder_mode,
                         cli.complexity,
+                        &board,
+                        1,
                     )
                 });
                 (
-                    bsa_handle.join().unwrap_or_else(|_| Err("BSA thread panicked".to_string())),
-                    pak_handle.join().unwrap_or_else(|_| Err("PAK thread panicked".to_string())),
+                    bsa_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("BSA thread panicked".to_string())),
+                    pak_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("PAK thread panicked".to_string())),
                 )
             });
             if let Err(e) = bsa_res {
@@ -299,13 +324,15 @@ fn main() {
                 eprintln!("ERROR: PAK phase failed: {e}");
                 process::exit(1);
             }
-            if cfg.generate_lipsync && !cli.no_lipsync {
-                if let Err(e) = facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers) {
+            if do_lipsync {
+                if let Err(e) =
+                    facial::run_phase_lipsync(&cfg, &eng, &mod_root, cli.workers, &board, 2)
+                {
                     eprintln!("ERROR: LIPSYNC phase failed: {e}");
                     process::exit(1);
                 }
             }
-            println!("\nALL DONE in {:?}", start.elapsed());
+            println!("\nALL DONE in {}", fmt_duration(start.elapsed()));
         }
         "verify" => {
             let target_pak = if cli.pak_path.is_empty() {
@@ -359,7 +386,7 @@ fn create_encoder(
             let enc = NativeEncoder::new(&cfg.opus_bitrate, &cfg.opus_gain_db)?;
             Ok((
                 Arc::new(enc),
-                format!("native (pure Safe Rust CELT, {} bps)", cfg.opus_bitrate),
+                format!("native (CELT, {} bps)", cfg.opus_bitrate),
             ))
         }
         other => Err(format!("unknown encoder {other:?} (available: native)")),
@@ -406,18 +433,23 @@ fn run_phase_bsa(
     eng: &mapping::Engine,
     mod_root: &Path,
     dummy_bsa: bool,
+    board: &ProgressBoard,
+    row: usize,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let orig_res = cfg.resolve_original_bsas()?;
     for w in &orig_res.warnings {
-        println!("WARN: {w}");
+        board.warn(w);
     }
 
-    let (remaster_paths, using_backup) = cfg.resolve_remaster_bsas()?;
-    println!(
-        "[BSA] Opening original BSAs ({} base, {} optional DLC)...",
-        orig_res.base.len(),
-        orig_res.optional_dlc.len()
+    let (remaster_paths, _using_backup) = cfg.resolve_remaster_bsas()?;
+    board.update(
+        row,
+        format!(
+            "Opening original BSAs ({} base, {} DLC)...",
+            orig_res.base.len(),
+            orig_res.optional_dlc.len()
+        ),
     );
     let mut orig_paths = orig_res.base.clone();
     orig_paths.extend(orig_res.optional_dlc.clone());
@@ -430,9 +462,13 @@ fn run_phase_bsa(
         Some(|rel: &str| custom_dir.join(rel).is_file()),
     );
     let stats = mapping::validate_counts(&orig_index, cfg.expected_audios(orig_res.has_optional_dlc));
-    println!(
-        "[BSA] Indexed {} German voice files (expected {}, match={})",
-        stats.convert_audios, stats.expected_audios, stats.matches_expected
+    board.update(
+        row,
+        format!(
+            "Indexed {} voices | streaming {} BSAs...",
+            stats.convert_audios,
+            remaster_paths.len()
+        ),
     );
 
     let out_dir = mod_root
@@ -440,13 +476,14 @@ fn run_phase_bsa(
         .join("Dev")
         .join("ObvData")
         .join("Data");
-    println!(
-        "[BSA] Streaming {} Remaster BSAs (backup={using_backup}) -> {}",
-        remaster_paths.len(),
-        out_dir.display()
-    );
 
-    for src_path in &remaster_paths {
+    let total_bsas = remaster_paths.len();
+    let mut written_bsas = 0usize;
+    let mut skipped_bsas = 0usize;
+    let mut total_replaced = 0usize;
+    let mut total_saved_bytes = 0u64;
+
+    for (idx, src_path) in remaster_paths.iter().enumerate() {
         let name = src_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -462,9 +499,18 @@ fn run_phase_bsa(
             .flat_map(|f| &f.entries)
             .any(|e| eng.match_remaster_voice(&e.path, &orig_index).is_some());
         if !has_german_voice {
-            println!("  {:<32} skipped (no German voices)", name);
+            skipped_bsas += 1;
             continue;
         }
+
+        board.update(
+            row,
+            format!(
+                "{name} ({}/{total_bsas}) | {total_replaced} replaced | {}",
+                idx + 1,
+                fmt_duration(t0.elapsed())
+            ),
+        );
 
         let dst_path = out_dir.join(name);
         // Valid 12-byte empty Oblivion .lip v1 stub (version=1, unpacked_size=0, packed=1).
@@ -508,18 +554,27 @@ fn run_phase_bsa(
         )
         .map_err(|e| format!("patch BSA {name}: {e}"))?;
 
-        println!(
-            "  {:<32} total={:5} replaced={:5} copied={:5} dedup={:5} saved={:.1}MB bytes={}",
-            name,
-            ps.total_files,
-            ps.replaced_files,
-            ps.copied_raw_files,
-            ps.dedup_files,
-            (ps.bytes_saved as f64) / (1024.0 * 1024.0),
-            ps.bytes_written
+        written_bsas += 1;
+        total_replaced += ps.replaced_files;
+        total_saved_bytes += ps.bytes_saved;
+        board.update(
+            row,
+            format!(
+                "{name} ({}/{total_bsas}) | {total_replaced} replaced | {:.1} MB saved | {}",
+                idx + 1,
+                (total_saved_bytes as f64) / (1024.0 * 1024.0),
+                fmt_duration(t0.elapsed())
+            ),
         );
     }
-    println!("[BSA] Done in {:?}", t0.elapsed());
+    board.finish(
+        row,
+        format!(
+            "Done | {written_bsas} BSAs ({skipped_bsas} skipped) | {total_replaced} replaced | {:.1} MB saved | {}",
+            (total_saved_bytes as f64) / (1024.0 * 1024.0),
+            fmt_duration(t0.elapsed())
+        ),
+    );
     Ok(())
 }
 
@@ -563,6 +618,8 @@ fn run_phase_pak(
     workers: usize,
     encoder_mode: &str,
     complexity: i32,
+    board: &ProgressBoard,
+    row: usize,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let workers = workers.max(1);
@@ -693,9 +750,12 @@ fn run_phase_pak(
     });
 
     let total = jobs.len();
-    println!(
-        "[PAK] Prepared {total} audio encode jobs ({workers} workers, backend={enc_label}, bitrate={}, gain={} dB)",
-        cfg.opus_bitrate, cfg.opus_gain_db
+    board.update(
+        row,
+        format!(
+            "0/{total} (0%) | {workers} workers, {}, {} dB",
+            cfg.opus_bitrate, cfg.opus_gain_db
+        ),
     );
 
     let out_pak_path = mod_root
@@ -821,11 +881,16 @@ fn run_phase_pak(
         });
 
         let mut last_print = Instant::now();
+        let interval = if board.is_tty() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
         while let Ok(r) = res_rx.recv() {
             let n = done_audios.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(err) = r.err {
                 encode_errs += 1;
-                println!("\nWARN: encode {}: {err}", r.audio_name);
+                board.warn(&format!("encode {}: {err}", r.audio_name));
                 continue;
             }
             for pb in r.bnks {
@@ -847,30 +912,31 @@ fn run_phase_pak(
                 }
                 written_bnks += 1;
             }
-            if last_print.elapsed() >= Duration::from_secs(2) || n == total {
-                print!(
-                    "\r[PAK] {n}/{total} audio files | {written_bnks} BNKs | {written_wems} WEMs ({skipped_wems} dedup) | {encode_errs} errors | {:?}",
-                    t0.elapsed()
+            if last_print.elapsed() >= interval || n == total {
+                let pct = (n * 100) / total.max(1);
+                board.update(
+                    row,
+                    format!(
+                        "{n}/{total} ({pct}%) | {written_bnks} BNKs | {written_wems} WEMs | {encode_errs} err | {}",
+                        fmt_duration(t0.elapsed())
+                    ),
                 );
-                let _ = io::stdout().flush();
                 last_print = Instant::now();
             }
         }
-        println!();
         Ok(())
     });
 
     write_res?;
     pw.close().map_err(|e| format!("finalize pak: {e}"))?;
-    println!(
-        "[PAK] Wrote {} (bnks={written_bnks} zlibBnks={} zlibSaved={:.1}MB wems={written_wems} pathDedup={skipped_wems} contentDedup={} dedupSaved={:.1}MB entries={} errors={encode_errs} elapsed={:?})",
-        out_pak_path.display(),
-        pw.zlib_count(),
-        (pw.zlib_bytes_saved() as f64) / (1024.0 * 1024.0),
-        pw.dedup_count(),
-        (pw.dedup_bytes_saved() as f64) / (1024.0 * 1024.0),
-        pw.entry_count(),
-        t0.elapsed()
+    let _ = enc_label;
+    board.finish(
+        row,
+        format!(
+            "Done | {total} audio | {written_bnks} BNKs | {written_wems} WEMs | {:.1} MB dedup | {encode_errs} err | {}",
+            (pw.dedup_bytes_saved() as f64) / (1024.0 * 1024.0),
+            fmt_duration(t0.elapsed())
+        ),
     );
     Ok(())
 }
@@ -906,9 +972,9 @@ fn run_phase_verify(pak_path: &Path) -> Result<(), String> {
     }
 
     println!(
-        "[VERIFY] {}: checked={checked} missing={missing} sizeMismatch={size_mismatch} ({:?})",
+        "[VERIFY] {}: checked={checked} missing={missing} sizeMismatch={size_mismatch} ({})",
         pak_path.display(),
-        t0.elapsed()
+        fmt_duration(t0.elapsed())
     );
     if missing > 0 || size_mismatch > 0 {
         return Err(format!(

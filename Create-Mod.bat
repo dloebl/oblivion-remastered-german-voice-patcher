@@ -52,7 +52,7 @@ set "DLC_2=DLCOrrery"
 set "DLC_3=DLCThievesDen"
 set "DLC_4=DLCVilelair"
 
-echo STEP: Building mod with streaming patcher (no tmp folder needed)...
+echo STEP: Building mod
 echo.
 "%~dp0tools\voxmeld\patcher.exe" -root "%~dp0." -phase all -out "%~dp0Mod"
 if errorlevel 1 (

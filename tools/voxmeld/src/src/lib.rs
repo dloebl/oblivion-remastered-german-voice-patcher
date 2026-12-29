@@ -13,6 +13,7 @@ pub mod kraken;
 pub mod lip;
 pub mod mapping;
 pub mod pak;
+pub mod progress;
 #[cfg(test)]
 pub mod testutil;
 pub mod wem;

@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -23,6 +22,7 @@ use crate::iostore::{
 };
 use crate::lip;
 use crate::mapping::{self, OriginalEntry};
+use crate::progress::{fmt_duration, ProgressBoard};
 use crate::zen_anim::ZenAnimTemplate;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -105,6 +105,8 @@ pub fn run_phase_lipsync(
     eng: &mapping::Engine,
     mod_root: &Path,
     workers: usize,
+    board: &ProgressBoard,
+    row: usize,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let workers = workers.max(1);
@@ -119,14 +121,16 @@ pub fn run_phase_lipsync(
         ));
     }
 
-    println!("[LIPSYNC] Reading vanilla animation manifest from {}...", utoc_path.display());
+    board.update(row, "Reading vanilla animation manifest...");
     let manifest = iostore::read_vanilla_facial_manifest(&utoc_path, &ucas_path)?;
     let template = Arc::new(ZenAnimTemplate::from_vanilla_uasset(&manifest.sample_uasset)?);
-    println!(
-        "[LIPSYNC] Found {} vanilla lipsync targets ({} imported packages, live SkeletonGuid loaded) in {:?}",
-        manifest.entries.len(),
-        template.imported_package_ids.len(),
-        t0.elapsed()
+    board.update(
+        row,
+        format!(
+            "Indexed {} vanilla targets ({}) | matching .lip...",
+            manifest.entries.len(),
+            fmt_duration(t0.elapsed())
+        ),
     );
 
     let orig_res = cfg.resolve_original_bsas()?;
@@ -183,7 +187,6 @@ pub fn run_phase_lipsync(
     let mut groups: HashMap<SourceKey, Vec<VanillaFacialEntry>> = HashMap::new();
     let mut matched_lip = 0usize;
     let mut matched_audio_fallback = 0usize;
-    let mut unmatched = 0usize;
 
     for v in manifest.entries {
         let Some(orig) = match_facial_entry(
@@ -193,7 +196,6 @@ pub fn run_phase_lipsync(
             &by_gender_stem,
             &by_stem,
         ) else {
-            unmatched += 1;
             continue;
         };
 
@@ -223,10 +225,12 @@ pub fn run_phase_lipsync(
         .into_iter()
         .map(|(source, targets)| FacialJob { source, targets })
         .collect();
-    let total_jobs = jobs.len();
 
-    println!(
-        "[LIPSYNC] Matched {total_targets} targets ({matched_lip} .lip, {matched_audio_fallback} audio-fallback, {unmatched} unmatched) across {total_jobs} unique sources using {workers} workers..."
+    board.update(
+        row,
+        format!(
+            "Matched {total_targets} targets ({matched_lip} .lip, {matched_audio_fallback} fallback) | {workers} workers..."
+        ),
     );
 
     let container_name = format!(
@@ -346,6 +350,11 @@ pub fn run_phase_lipsync(
         drop(tx);
 
         let mut last_print = Instant::now();
+        let interval = if board.is_tty() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
         for msg in rx {
             let batch = msg?;
             for pkg in batch {
@@ -357,32 +366,36 @@ pub fn run_phase_lipsync(
                     &pkg.blocks,
                 )?;
                 let n = done_targets.fetch_add(1, Ordering::Relaxed) + 1;
-                if last_print.elapsed() >= Duration::from_secs(2) || n == total_targets {
-                    print!(
-                        "\r[LIPSYNC] {n}/{total_targets} assets | {:.1} MB ucas | {} errors | {:?}",
-                        (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
-                        parse_errs.load(Ordering::Relaxed),
-                        t0.elapsed()
+                if last_print.elapsed() >= interval || n == total_targets {
+                    let pct = (n * 100) / total_targets.max(1);
+                    board.update(
+                        row,
+                        format!(
+                            "{n}/{total_targets} ({pct}%) | {:.1} MB ucas | {} err | {}",
+                            (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
+                            parse_errs.load(Ordering::Relaxed),
+                            fmt_duration(t0.elapsed())
+                        ),
                     );
-                    let _ = io::stdout().flush();
                     last_print = Instant::now();
                 }
             }
         }
-        println!();
         Ok(())
     });
 
     write_res?;
     writer.close()?;
 
-    println!(
-        "[LIPSYNC] Wrote {}.{{utoc,ucas,pak}} ({} packages, {:.1} MB ucas, {} errors) in {:?}",
-        out_base.display(),
-        writer.package_count(),
-        (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
-        parse_errs.load(Ordering::Relaxed),
-        t0.elapsed()
+    board.finish(
+        row,
+        format!(
+            "Done | {} assets | {:.1} MB ucas | {} err | {}",
+            writer.package_count(),
+            (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
+            parse_errs.load(Ordering::Relaxed),
+            fmt_duration(t0.elapsed())
+        ),
     );
     Ok(())
 }
