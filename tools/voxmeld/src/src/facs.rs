@@ -125,17 +125,14 @@ pub fn map_lip_to_facs(lip: &LipData) -> FacsAnimation {
         };
     }
 
-    // Apply frame_offset (typically negative, e.g. -3..-9 frames).
-    // Frames with time < 0 are skipped; if all would be skipped, keep from 0.
+    // Do not shift earlier by negative `frame_offset`: in UE5 this trims 0.15-0.37s off
+    // the end of dialogue lines, causing lips to stop before the final syllable finishes.
     let mut times = Vec::with_capacity(raw_frames.len());
     let mut sampled: Vec<[f32; NUM_FACS_CURVES]> = Vec::with_capacity(raw_frames.len());
 
+    let pos_offset = lip.frame_offset.max(0) as usize;
     for (i, ch) in raw_frames.iter().enumerate() {
-        let shifted = (i as i32) + lip.frame_offset;
-        if shifted < 0 {
-            continue;
-        }
-        let t = (shifted as f32) / LIP_FPS;
+        let t = ((i + pos_offset) as f32) / LIP_FPS;
         times.push(t);
         sampled.push(map_single_frame(ch));
     }
@@ -183,6 +180,16 @@ pub fn map_lip_to_facs(lip: &LipData) -> FacsAnimation {
             smooth[n - 1] = col[n - 1];
         } else {
             smooth.copy_from_slice(&col);
+        }
+
+        // Smoothly taper the last ~3 frames (~0.10s) to 0.0 so animations never end
+        // stuck on a non-zero jawOpen/lip pose after dialogue audio finishes.
+        if n >= 3 {
+            smooth[n - 3] *= 0.66;
+            smooth[n - 2] *= 0.33;
+            smooth[n - 1] = 0.0;
+        } else if n >= 1 {
+            smooth[n - 1] = 0.0;
         }
 
         // Reduce keyframes via Ramer-Douglas-Peucker with tolerance epsilon = 0.006.
@@ -257,9 +264,10 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, big_aah * 0.15);
 
     // 2: BMP (bilabial closure: B, M, P)
-    add_quad(&mut o, TOGETHER_DL, TOGETHER_DR, TOGETHER_UL, TOGETHER_UR, bmp * 0.80);
-    add_lr(&mut o, PRESS_DL, PRESS_DR, bmp * 0.50);
-    add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, bmp * 0.22);
+    // Keep closure gentle without lower-lip roll-in to prevent lower-lip/upper-lip clipping
+    // on MetaHuman rigs (especially Argonians and Redguards).
+    add_quad(&mut o, TOGETHER_DL, TOGETHER_DR, TOGETHER_UL, TOGETHER_UR, bmp * 0.50);
+    add_lr(&mut o, PRESS_DL, PRESS_DR, bmp * 0.18);
 
     // 3: ChJSh (post-alveolar: Ch, J, Sh)
     o[JAW_OPEN] = o[JAW_OPEN].max(chjsh * 0.20);
@@ -284,10 +292,12 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, eh * 0.16);
 
     // 7: FV (labiodental: F, V)
+    // Subtle lower-lip tuck only — high LowerLipBite/RollIn pushes the lower lip through
+    // the upper teeth/lip on MetaHuman rigs.
     o[JAW_OPEN] = o[JAW_OPEN].max(fv * 0.11);
-    add_lr(&mut o, LOWER_BITE_L, LOWER_BITE_R, fv * 0.65);
-    add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, fv * 0.42);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, fv * 0.20);
+    add_lr(&mut o, LOWER_BITE_L, LOWER_BITE_R, fv * 0.15);
+    add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, fv * 0.08);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, fv * 0.12);
 
     // 8: I (short I)
     o[JAW_OPEN] = o[JAW_OPEN].max(i_vis * 0.24);
