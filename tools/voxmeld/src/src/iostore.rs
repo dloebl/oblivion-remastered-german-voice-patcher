@@ -48,12 +48,77 @@ pub struct VanillaFacialEntry {
     pub asset_name: String,
     /// `FPackageId` (= `CityHash64(utf16le(lowercase(package_path)))`).
     pub package_id: u64,
+    /// Uncompressed chunk offset in the vanilla `.ucas` container.
+    pub chunk_off: u64,
+    /// Uncompressed chunk length in bytes.
+    pub chunk_len: u64,
+}
+
+/// One compression block descriptor from `OblivionRemastered-Windows.utoc`.
+#[derive(Debug, Clone, Copy)]
+pub struct UcasBlockDesc {
+    pub offset: u64,
+    pub comp_size: u32,
+    pub uncomp_size: u32,
+    pub method: u8,
+}
+
+/// Thread-safe descriptor table for decompressing chunks from `OblivionRemastered-Windows.ucas`.
+pub struct VanillaUcasIndex {
+    pub comp_block_size: u64,
+    pub blocks: Vec<UcasBlockDesc>,
+}
+
+impl VanillaUcasIndex {
+    /// Reads and decompresses a single chunk from an open `.ucas` file handle.
+    pub fn read_chunk(
+        &self,
+        ucas: &mut File,
+        chunk_off: u64,
+        chunk_len: u64,
+    ) -> Result<Vec<u8>, String> {
+        if chunk_len == 0 {
+            return Ok(Vec::new());
+        }
+        let first_blk = (chunk_off / self.comp_block_size) as usize;
+        let last_blk = ((chunk_off + chunk_len - 1) / self.comp_block_size) as usize;
+        let off_in_first = (chunk_off % self.comp_block_size) as usize;
+        if last_blk >= self.blocks.len() {
+            return Err("ucas block index out of range".to_string());
+        }
+
+        let mut full_buf =
+            Vec::with_capacity(((last_blk - first_blk + 1) as u64 * self.comp_block_size) as usize);
+        let mut cbuf = Vec::new();
+        for b in first_blk..=last_blk {
+            let blk = self.blocks[b];
+            cbuf.resize(blk.comp_size as usize, 0);
+            ucas.seek(SeekFrom::Start(blk.offset))
+                .map_err(|e| format!("seek ucas: {e}"))?;
+            ucas.read_exact(&mut cbuf)
+                .map_err(|e| format!("read ucas block: {e}"))?;
+
+            if blk.method == 0 {
+                full_buf.extend_from_slice(&cbuf[..blk.uncomp_size as usize]);
+            } else {
+                let dec = kraken::decompress(&cbuf, blk.uncomp_size as usize)
+                    .map_err(|e| format!("kraken decompress ucas block: {e}"))?;
+                full_buf.extend_from_slice(&dec);
+            }
+        }
+        let end = off_in_first + chunk_len as usize;
+        if end > full_buf.len() {
+            return Err("decompressed ucas chunk shorter than expected".to_string());
+        }
+        Ok(full_buf[off_in_first..end].to_vec())
+    }
 }
 
 /// Manifest extracted from `OblivionRemastered-Windows.utoc` + one reference `.uasset`.
 pub struct VanillaFacialManifest {
     pub entries: Vec<VanillaFacialEntry>,
     pub sample_uasset: Vec<u8>,
+    pub ucas_index: VanillaUcasIndex,
 }
 
 fn read_u32(b: &[u8], off: usize) -> u32 {
@@ -218,11 +283,25 @@ pub fn read_vanilla_facial_manifest(
                     if sample_chunk_idx.is_none() && rel.starts_with("Generic/Nord/F/") {
                         sample_chunk_idx = Some(chunk_idx);
                     }
+                    let ol_pos = offsets_pos + chunk_idx * 10;
+                    let ol = &data[ol_pos..ol_pos + 10];
+                    let chunk_off = ((ol[0] as u64) << 32)
+                        | ((ol[1] as u64) << 24)
+                        | ((ol[2] as u64) << 16)
+                        | ((ol[3] as u64) << 8)
+                        | (ol[4] as u64);
+                    let chunk_len = ((ol[5] as u64) << 32)
+                        | ((ol[6] as u64) << 24)
+                        | ((ol[7] as u64) << 16)
+                        | ((ol[8] as u64) << 8)
+                        | (ol[9] as u64);
                     entries.push(VanillaFacialEntry {
                         rel_path: rel.to_string(),
                         package_path,
                         asset_name,
                         package_id,
+                        chunk_off,
+                        chunk_len,
                     });
                 }
             }
@@ -239,6 +318,29 @@ pub fn read_vanilla_facial_manifest(
         .or_else(|| if entries.is_empty() { None } else { Some(0) })
         .ok_or_else(|| "no vanilla facial animation entries found in utoc".to_string())?;
 
+    let mut blocks = Vec::with_capacity(block_count);
+    for b in 0..block_count {
+        let blk = &data[blocks_pos + b * 12..blocks_pos + b * 12 + 12];
+        let offset = (blk[0] as u64)
+            | ((blk[1] as u64) << 8)
+            | ((blk[2] as u64) << 16)
+            | ((blk[3] as u64) << 24)
+            | ((blk[4] as u64) << 32);
+        let comp_size = (blk[5] as u32) | ((blk[6] as u32) << 8) | ((blk[7] as u32) << 16);
+        let uncomp_size = (blk[8] as u32) | ((blk[9] as u32) << 8) | ((blk[10] as u32) << 16);
+        let method = blk[11];
+        blocks.push(UcasBlockDesc {
+            offset,
+            comp_size,
+            uncomp_size,
+            method,
+        });
+    }
+    let ucas_index = VanillaUcasIndex {
+        comp_block_size,
+        blocks,
+    };
+
     // Extract and decompress the single reference vanilla .uasset from .ucas.
     let ol = &data[offsets_pos + sample_idx * 10..offsets_pos + sample_idx * 10 + 10];
     let chunk_off = ((ol[0] as u64) << 32)
@@ -252,44 +354,13 @@ pub fn read_vanilla_facial_manifest(
         | ((ol[8] as u64) << 8)
         | (ol[9] as u64);
 
-    let first_blk = (chunk_off / comp_block_size) as usize;
-    let last_blk = ((chunk_off + chunk_len - 1) / comp_block_size) as usize;
-    let off_in_first = (chunk_off % comp_block_size) as usize;
-
     let mut ucas = File::open(ucas_path)
         .map_err(|e| format!("open vanilla ucas {}: {e}", ucas_path.display()))?;
-    let mut full_buf = Vec::with_capacity(((last_blk - first_blk + 1) as u64 * comp_block_size) as usize);
-
-    for b in first_blk..=last_blk {
-        let blk = &data[blocks_pos + b * 12..blocks_pos + b * 12 + 12];
-        let blk_off = (blk[0] as u64)
-            | ((blk[1] as u64) << 8)
-            | ((blk[2] as u64) << 16)
-            | ((blk[3] as u64) << 24)
-            | ((blk[4] as u64) << 32);
-        let blk_comp = (blk[5] as usize) | ((blk[6] as usize) << 8) | ((blk[7] as usize) << 16);
-        let blk_uncomp = (blk[8] as usize) | ((blk[9] as usize) << 8) | ((blk[10] as usize) << 16);
-        let blk_method = blk[11];
-
-        let mut cbuf = vec![0u8; blk_comp];
-        ucas.seek(SeekFrom::Start(blk_off))
-            .map_err(|e| format!("seek ucas: {e}"))?;
-        ucas.read_exact(&mut cbuf)
-            .map_err(|e| format!("read ucas block: {e}"))?;
-
-        if blk_method == 0 {
-            full_buf.extend_from_slice(&cbuf[..blk_uncomp]);
-        } else {
-            let dec = kraken::decompress(&cbuf, blk_uncomp)
-                .map_err(|e| format!("kraken decompress reference facial uasset: {e}"))?;
-            full_buf.extend_from_slice(&dec);
-        }
-    }
-
-    let sample_uasset = full_buf[off_in_first..off_in_first + chunk_len as usize].to_vec();
+    let sample_uasset = ucas_index.read_chunk(&mut ucas, chunk_off, chunk_len)?;
     Ok(VanillaFacialManifest {
         entries,
         sample_uasset,
+        ucas_index,
     })
 }
 

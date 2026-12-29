@@ -6,7 +6,7 @@
 //! a Zlib-compressed IoStore container (`.utoc` v5 + `.ucas` + 339-byte `.pak` stub).
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -124,6 +124,8 @@ pub fn run_phase_lipsync(
     board.update(row, "Reading vanilla animation manifest...");
     let manifest = iostore::read_vanilla_facial_manifest(&utoc_path, &ucas_path)?;
     let template = Arc::new(ZenAnimTemplate::from_vanilla_uasset(&manifest.sample_uasset)?);
+    let ucas_index = Arc::new(manifest.ucas_index);
+    let ucas_path_arc = Arc::new(ucas_path);
     board.update(
         row,
         format!(
@@ -262,10 +264,13 @@ pub fn run_phase_lipsync(
             let tx = tx.clone();
             let orig_set = Arc::clone(&orig_set);
             let template = Arc::clone(&template);
+            let ucas_index = Arc::clone(&ucas_index);
+            let ucas_path = Arc::clone(&ucas_path_arc);
             let parse_errs = Arc::clone(&parse_errs);
             let custom_dir = Arc::clone(&custom_dir_arc);
 
             s.spawn(move || {
+                let mut ucas_file = File::open(ucas_path.as_ref()).ok();
                 loop {
                     let job = {
                         let mut guard = job_iter.lock().unwrap();
@@ -324,7 +329,25 @@ pub fn run_phase_lipsync(
                     };
 
                     let facs_anim = facs::map_lip_to_facs(&lip_data);
-                    let encoded = ZenAnimTemplate::encode_curves(&facs_anim);
+                    let encoded = if let (Some(uf), Some(first_target)) =
+                        (ucas_file.as_mut(), job.targets.first())
+                    {
+                        match ucas_index
+                            .read_chunk(uf, first_target.chunk_off, first_target.chunk_len)
+                            .and_then(|raw| {
+                                ZenAnimTemplate::extract_vanilla_upper_curves(
+                                    &raw,
+                                    facs_anim.sequence_length,
+                                )
+                            }) {
+                            Ok(upper) if !upper.is_empty() => {
+                                ZenAnimTemplate::encode_hybrid_curves(&facs_anim, upper)
+                            }
+                            _ => ZenAnimTemplate::encode_curves(&facs_anim),
+                        }
+                    } else {
+                        ZenAnimTemplate::encode_curves(&facs_anim)
+                    };
 
                     let mut batch = Vec::with_capacity(job.targets.len());
                     for t in job.targets {

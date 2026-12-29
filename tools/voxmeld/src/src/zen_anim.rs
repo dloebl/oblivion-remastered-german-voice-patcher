@@ -6,6 +6,8 @@
 //! then emits `FAnimCurveCompressionCodec_CompressedRichCurve` (`RCCF_Linear` / `RCCF_Constant`)
 //! streams for each localized dialogue line.
 
+use std::collections::HashSet;
+
 use crate::cityhash::{ue_name_hash, ue_package_id};
 use crate::facs::{FacsAnimation, FacsCurve, FACS_CURVE_NAMES, NUM_FACS_CURVES};
 
@@ -35,16 +37,17 @@ pub struct ZenAnimTemplate {
     pub payload_prefix: Vec<u8>,
     /// Byte offset of `SequenceLength: f32` inside `payload_prefix`.
     pub seq_len_offset: usize,
-    /// Precomputed CityHash64 hashes for the fixed `FACS_CURVE_NAMES` entries.
-    curve_name_hashes: Vec<u64>,
 }
 
-/// Pre-encoded `CompressedCurveByteStream` for one unique German `.lip` file,
+/// Pre-encoded `CompressedCurveByteStream` for one unique German `.lip` file
+/// (optionally merged with time-scaled vanilla upper-face expression curves),
 /// reusable across multiple Remaster race/gender/altvoice `.uasset` targets.
 #[derive(Debug, Clone)]
 pub struct EncodedCurveStream {
     pub sequence_length: f32,
     pub compressed_raw_data_size: u32,
+    pub curve_names: Vec<String>,
+    pub curve_name_hashes: Vec<u64>,
     pub stream_bytes: Vec<u8>,
 }
 
@@ -54,8 +57,82 @@ fn read_u32(b: &[u8], off: usize) -> u32 {
 fn read_i32(b: &[u8], off: usize) -> i32 {
     i32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
+fn read_f32(b: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
 fn read_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+/// Returns true for vanilla upper-face expression curves (eyes, brows, cheeks, nose, neck)
+/// and upper-face wrinkle maps that should be preserved and time-scaled onto German dialogue.
+pub fn is_vanilla_upper_face_curve(name: &str) -> bool {
+    if name.starts_with("CTRL_expressions_") {
+        return !name.contains("jaw")
+            && !name.contains("mouth")
+            && !name.contains("tongue")
+            && !name.contains("teeth");
+    }
+    if name.starts_with("FRM_WMmultipliers_") {
+        let is_upper = name.contains("blink")
+            || name.contains("brow")
+            || name.contains("forehead")
+            || name.contains("squint")
+            || name.contains("eye")
+            || name.contains("nose");
+        let is_lower = name.contains("lips")
+            || name.contains("mouth")
+            || name.contains("purse")
+            || name.contains("chin")
+            || name.contains("jaw");
+        return is_upper && !is_lower;
+    }
+    false
+}
+
+fn parse_namemap(uasset: &[u8], hdr_size: usize) -> Result<Vec<String>, String> {
+    let hv = NAME_HASH_VERSION.to_le_bytes();
+    let hv_pos = uasset[..hdr_size]
+        .windows(8)
+        .position(|w| w == hv)
+        .ok_or_else(|| "NameMap hash version not found in vanilla uasset".to_string())?;
+    if hv_pos < 8 {
+        return Err("invalid NameMap offset".to_string());
+    }
+    let start = hv_pos - 8;
+    let count = read_u32(uasset, start) as usize;
+    let hdrs_start = start + 16 + count * 8;
+    let strs_start = hdrs_start + count * 2;
+    if strs_start > hdr_size {
+        return Err("truncated NameMap headers in vanilla uasset".to_string());
+    }
+    let mut pos = strs_start;
+    let mut names = Vec::with_capacity(count);
+    for i in 0..count {
+        let hi = uasset[hdrs_start + i * 2] as usize;
+        let lo = uasset[hdrs_start + i * 2 + 1] as usize;
+        let is_wide = (hi & 0x80) != 0;
+        let len = ((hi & 0x7F) << 8) | lo;
+        if is_wide {
+            let bytes = len * 2;
+            if pos + bytes > hdr_size {
+                return Err("truncated wide NameMap entry".to_string());
+            }
+            let mut u16s = Vec::with_capacity(len);
+            for k in 0..len {
+                u16s.push(u16::from_le_bytes([uasset[pos + k * 2], uasset[pos + k * 2 + 1]]));
+            }
+            pos += bytes;
+            names.push(String::from_utf16_lossy(&u16s));
+        } else {
+            if pos + len > hdr_size {
+                return Err("truncated UTF-8 NameMap entry".to_string());
+            }
+            names.push(String::from_utf8_lossy(&uasset[pos..pos + len]).to_string());
+            pos += len;
+        }
+    }
+    Ok(names)
 }
 
 impl ZenAnimTemplate {
@@ -116,8 +193,6 @@ impl ZenAnimTemplate {
         let prefix_end = marker_pos + 30;
         let payload_prefix = payload[..prefix_end].to_vec();
 
-        let curve_name_hashes = FACS_CURVE_NAMES.iter().map(|n| ue_name_hash(n)).collect();
-
         Ok(Self {
             package_flags,
             imp_pub,
@@ -135,34 +210,160 @@ impl ZenAnimTemplate {
             imported_package_ids,
             payload_prefix,
             seq_len_offset,
-            curve_name_hashes,
         })
     }
 
-    /// Encodes a `FacsAnimation` into UE 5.3 `FAnimCurveCompressionCodec_CompressedRichCurve`.
-    pub fn encode_curves(anim: &FacsAnimation) -> EncodedCurveStream {
-        assert_eq!(anim.curves.len(), NUM_FACS_CURVES);
-        let desc_table_size = NUM_FACS_CURVES * 12;
+    /// Extracts upper-face expression curves and upper-face wrinkle maps from a vanilla
+    /// Oblivion Remastered `.uasset` and time-scales them to `target_len` seconds.
+    pub fn extract_vanilla_upper_curves(
+        uasset: &[u8],
+        target_len: f32,
+    ) -> Result<Vec<(String, FacsCurve)>, String> {
+        if uasset.len() < 128 {
+            return Err("vanilla uasset too small".to_string());
+        }
+        let hdr_size = read_u32(uasset, 4) as usize;
+        if hdr_size >= uasset.len() {
+            return Err("invalid Zen hdr_size".to_string());
+        }
+        let names = parse_namemap(uasset, hdr_size)?;
+        let payload = &uasset[hdr_size..];
 
-        // Pre-calculate total key data bytes.
+        let marker = [0xF6u8, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00];
+        let marker_pos = payload
+            .windows(8)
+            .take(128)
+            .position(|w| w == marker)
+            .ok_or_else(|| "SequenceLength marker not found".to_string())?;
+        if marker_pos < 4 || marker_pos + 42 > payload.len() {
+            return Err("invalid marker position".to_string());
+        }
+        let en_len = read_f32(payload, marker_pos - 4);
+        let prefix_end = marker_pos + 30;
+        let num_curves = read_u32(payload, prefix_end + 8) as usize;
+        let names_off = prefix_end + 12;
+        if names_off + num_curves * 8 > payload.len() {
+            return Err("truncated CompressedCurveNames".to_string());
+        }
+
+        let codec_needle = b"CurveCompressionCodec\0";
+        let codec_pos = payload[names_off + num_curves * 8..]
+            .windows(codec_needle.len())
+            .position(|w| w == codec_needle)
+            .map(|p| names_off + num_curves * 8 + p)
+            .ok_or_else(|| "CurveCompressionCodec not found".to_string())?;
+        let stream_len_off = codec_pos + codec_needle.len();
+        if stream_len_off + 4 > payload.len() {
+            return Err("truncated stream length".to_string());
+        }
+        let stream_len = read_u32(payload, stream_len_off) as usize;
+        let stream_start = stream_len_off + 4;
+        if stream_start + stream_len > payload.len() {
+            return Err("truncated CompressedCurveByteStream".to_string());
+        }
+        let stream = &payload[stream_start..stream_start + stream_len];
+
+        let scale = if en_len > 1e-4 {
+            target_len / en_len
+        } else {
+            1.0
+        };
+        let mut out = Vec::new();
+
+        for i in 0..num_curves {
+            let name_idx = read_u32(payload, names_off + i * 8) as usize;
+            let Some(name) = names.get(name_idx) else {
+                continue;
+            };
+            if !is_vanilla_upper_face_curve(name) {
+                continue;
+            }
+            let desc_off = i * 12;
+            if desc_off + 12 > stream.len() {
+                break;
+            }
+            let cf = stream[desc_off];
+            let kf = stream[desc_off + 1];
+            match cf {
+                1 => {
+                    // RCCF_Constant
+                    let v = read_f32(stream, desc_off + 4);
+                    if v.abs() >= 0.002 {
+                        out.push((name.clone(), FacsCurve::Constant(v)));
+                    }
+                }
+                2 | 3 => {
+                    // RCCF_Linear (stride 4B/key) or RCCF_Cubic (stride 12B/key: value, arrive, leave)
+                    let nkeys = read_i32(stream, desc_off + 4);
+                    if nkeys <= 0 {
+                        continue;
+                    }
+                    let n = nkeys as usize;
+                    let data_off = read_u32(stream, desc_off + 8) as usize;
+                    let time_bytes = if kf == 0 { n * 2 } else { n * 4 };
+                    let val_stride = if cf == 2 { 4 } else { 12 };
+                    let vals_off = data_off + time_bytes;
+                    if vals_off + n * val_stride > stream.len() {
+                        continue;
+                    }
+
+                    let mut times = Vec::with_capacity(n);
+                    let mut values = Vec::with_capacity(n);
+                    let mut max_abs = 0.0f32;
+                    for k in 0..n {
+                        let t_raw = if kf == 0 {
+                            let u = u16::from_le_bytes([
+                                stream[data_off + k * 2],
+                                stream[data_off + k * 2 + 1],
+                            ]);
+                            (u as f32 / 65535.0) * en_len
+                        } else {
+                            read_f32(stream, data_off + k * 4)
+                        };
+                        let v = read_f32(stream, vals_off + k * val_stride);
+                        if v.abs() > max_abs {
+                            max_abs = v.abs();
+                        }
+                        times.push((t_raw * scale).clamp(0.0, target_len));
+                        values.push(v);
+                    }
+                    if max_abs >= 0.002 {
+                        out.push((name.clone(), FacsCurve::Linear { times, values }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Encodes an arbitrary list of named curves into UE 5.3
+    /// `FAnimCurveCompressionCodec_CompressedRichCurve`.
+    pub fn encode_named_curves(
+        sequence_length: f32,
+        num_frames: usize,
+        curves: &[(String, FacsCurve)],
+    ) -> EncodedCurveStream {
+        let num_curves = curves.len();
+        let desc_table_size = num_curves * 12;
+
         let mut key_data_bytes = 0usize;
-        for c in &anim.curves {
+        for (_, c) in curves {
             if let FacsCurve::Linear { times, .. } = c {
-                key_data_bytes += times.len() * 8; // times[n] (f32) + values[n] (f32)
+                key_data_bytes += times.len() * 8;
             }
         }
 
         let mut stream = Vec::with_capacity(desc_table_size + key_data_bytes);
         let mut data_off = desc_table_size as u32;
 
-        // 1. Write 12-byte FCurveDesc table.
-        for c in &anim.curves {
+        for (_, c) in curves {
             match c {
                 FacsCurve::Constant(v) => {
                     stream.push(0x01); // RCCF_Constant
                     stream.push(0x01); // RCKTCF_float32
-                    stream.push(0x04); // RCCE_Constant (PreInfinityExtrap)
-                    stream.push(0x04); // RCCE_Constant (PostInfinityExtrap)
+                    stream.push(0x04); // RCCE_Constant
+                    stream.push(0x04); // RCCE_Constant
                     stream.extend_from_slice(&v.to_le_bytes());
                     stream.extend_from_slice(&data_off.to_le_bytes());
                 }
@@ -179,8 +380,7 @@ impl ZenAnimTemplate {
             }
         }
 
-        // 2. Write key data blocks (times array followed by values array per Linear curve).
-        for c in &anim.curves {
+        for (_, c) in curves {
             if let FacsCurve::Linear { times, values } = c {
                 for &t in times {
                     stream.extend_from_slice(&t.to_le_bytes());
@@ -191,15 +391,64 @@ impl ZenAnimTemplate {
             }
         }
 
-        // Approximate uncompressed FRichCurve memory size matching UE5's CompressedRawDataSize.
+        let curve_names: Vec<String> = curves.iter().map(|(n, _)| n.clone()).collect();
+        let curve_name_hashes: Vec<u64> = curve_names.iter().map(|n| ue_name_hash(n)).collect();
         let compressed_raw_data_size =
-            (NUM_FACS_CURVES as u32) * (192 + (anim.num_frames as u32) * 28);
+            (num_curves as u32) * (192 + (num_frames as u32) * 28);
 
         EncodedCurveStream {
-            sequence_length: anim.sequence_length,
+            sequence_length,
             compressed_raw_data_size,
+            curve_names,
+            curve_name_hashes,
             stream_bytes: stream,
         }
+    }
+
+    /// Encodes a `FacsAnimation` (40 `.lip`-driven curves) into UE 5.3
+    /// `FAnimCurveCompressionCodec_CompressedRichCurve`.
+    pub fn encode_curves(anim: &FacsAnimation) -> EncodedCurveStream {
+        assert_eq!(anim.curves.len(), NUM_FACS_CURVES);
+        let named: Vec<(String, FacsCurve)> = FACS_CURVE_NAMES
+            .iter()
+            .zip(anim.curves.iter())
+            .map(|(&n, c)| (n.to_string(), c.clone()))
+            .collect();
+        Self::encode_named_curves(anim.sequence_length, anim.num_frames, &named)
+    }
+
+    /// Combines German `.lip`-driven lower-face curves (`jaw*`, `mouth*`, `tongue*`) with
+    /// time-scaled vanilla upper-face expression curves & upper-face wrinkle maps.
+    pub fn encode_hybrid_curves(
+        anim: &FacsAnimation,
+        vanilla_upper: Vec<(String, FacsCurve)>,
+    ) -> EncodedCurveStream {
+        assert_eq!(anim.curves.len(), NUM_FACS_CURVES);
+        let has_vanilla_brows = vanilla_upper
+            .iter()
+            .any(|(n, _)| n.starts_with("CTRL_expressions_brow"));
+
+        let mut merged: Vec<(String, FacsCurve)> =
+            Vec::with_capacity(NUM_FACS_CURVES + vanilla_upper.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(NUM_FACS_CURVES + vanilla_upper.len());
+
+        // 1. German .lip curves (skip .lip browRaise 0..4 when vanilla provides real brow curves).
+        let start_idx = if has_vanilla_brows { 4 } else { 0 };
+        for i in start_idx..NUM_FACS_CURVES {
+            let name = FACS_CURVE_NAMES[i].to_string();
+            if seen.insert(name.clone()) {
+                merged.push((name, anim.curves[i].clone()));
+            }
+        }
+
+        // 2. Time-scaled vanilla upper-face expression & wrinkle-map curves.
+        for (name, curve) in vanilla_upper {
+            if seen.insert(name.clone()) {
+                merged.push((name, curve));
+            }
+        }
+
+        Self::encode_named_curves(anim.sequence_length, anim.num_frames, &merged)
     }
 
     /// Serializes a complete UE 5.3 Zen `.uasset` package for the given target package path,
@@ -213,13 +462,14 @@ impl ZenAnimTemplate {
         let (asset_base, asset_num) = split_fname_number(asset_name);
         let (pkg_base, pkg_num) = split_fname_number(package_path);
 
-        let asset_name_idx = NUM_FACS_CURVES as u32;
-        let pkg_name_idx = (NUM_FACS_CURVES + 1) as u32;
-        let num_names = NUM_FACS_CURVES + 2;
+        let num_curves = curves.curve_names.len();
+        let asset_name_idx = num_curves as u32;
+        let pkg_name_idx = (num_curves + 1) as u32;
+        let num_names = num_curves + 2;
 
         // 1. Build NameMap (batch format: count, str_bytes, hash_ver, hashes[], headers[], strings[]).
         let mut str_bytes = 0usize;
-        for &n in FACS_CURVE_NAMES {
+        for n in &curves.curve_names {
             str_bytes += n.len();
         }
         str_bytes += asset_base.len() + pkg_base.len();
@@ -229,14 +479,14 @@ impl ZenAnimTemplate {
         name_map.extend_from_slice(&(str_bytes as u32).to_le_bytes());
         name_map.extend_from_slice(&NAME_HASH_VERSION.to_le_bytes());
 
-        for &h in &self.curve_name_hashes {
+        for &h in &curves.curve_name_hashes {
             name_map.extend_from_slice(&h.to_le_bytes());
         }
         name_map.extend_from_slice(&ue_name_hash(asset_base).to_le_bytes());
         name_map.extend_from_slice(&ue_name_hash(pkg_base).to_le_bytes());
 
         // 2-byte big-endian length headers (bit 15 = 0 for UTF-8/ASCII).
-        for &n in FACS_CURVE_NAMES {
+        for n in &curves.curve_names {
             let l = n.len() as u16;
             name_map.push((l >> 8) as u8);
             name_map.push((l & 0xFF) as u8);
@@ -246,7 +496,7 @@ impl ZenAnimTemplate {
             name_map.push((l >> 8) as u8);
             name_map.push((l & 0xFF) as u8);
         }
-        for &n in FACS_CURVE_NAMES {
+        for n in &curves.curve_names {
             name_map.extend_from_slice(n.as_bytes());
         }
         name_map.extend_from_slice(asset_base.as_bytes());
@@ -270,7 +520,7 @@ impl ZenAnimTemplate {
             + 4 // CompressedRawDataSize
             + 4 // CompressedTrackToSkeletonMapTable.Num() = 0
             + 4 // CompressedCurveNames.Num()
-            + NUM_FACS_CURVES * 8
+            + num_curves * 8
             + 12 // empty bone codec / byte stream (3 x u32 = 0)
             + 4 + CURVE_CODEC_PATH.len()
             + 4 + curves.stream_bytes.len()
@@ -337,8 +587,8 @@ impl ZenAnimTemplate {
 
         out.extend_from_slice(&curves.compressed_raw_data_size.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // 0 bone tracks
-        out.extend_from_slice(&(NUM_FACS_CURVES as u32).to_le_bytes());
-        for i in 0..NUM_FACS_CURVES as u32 {
+        out.extend_from_slice(&(num_curves as u32).to_le_bytes());
+        for i in 0..num_curves as u32 {
             out.extend_from_slice(&i.to_le_bytes()); // FName Index
             out.extend_from_slice(&0u32.to_le_bytes()); // FName Number = 0
         }
