@@ -11,7 +11,7 @@ https://discord.gg/TVfn6xkBhB
 # Requirements
 - Windows
 - Oblivion Remastered and the original German version of Oblivion installed locally
-- About 6 GB of free storage (`~3.5 GB` `.bsa` + `~1.5 GB` deduplicated `.pak` at default `64k` SWB VBR + `~0.6 GB` lipsync `.ucas`)
+- About 2.5 GB of free storage (`~80 MB` compact `.bsa` + `~1.5 GB` deduplicated `.pak` at default `64k` SWB VBR + `~0.6 GB` lipsync `.ucas`)
 
 # Audio settings
 Optional, configurable in `config\settings.txt` or via CLI flags:
@@ -39,7 +39,7 @@ Optional, configurable in `config\settings.txt` or via CLI flags:
   -out "Mod"
 ```
 Available phases: `check`, `bsa`, `wem`, `pak`, `lipsync`, `all`, `verify`, `diff-bsa`.
-Additional path overrides: `-backup <dir>`, `-ignore-mismatch`, `-no-lipsync`, `-pak <file>`, `-baseline <dir>`.
+Additional path overrides: `-backup <dir>`, `-ignore-mismatch`, `-no-lipsync`, `-no-dummy-bsa`, `-pak <file>`, `-baseline <dir>`.
 
 # Open Source credits
 The patcher is built in 100% Safe Rust (`#![forbid(unsafe_code)]`) with zero external dependencies. The following open source references were used for the in-tree implementations. A big thank you to the original authors!

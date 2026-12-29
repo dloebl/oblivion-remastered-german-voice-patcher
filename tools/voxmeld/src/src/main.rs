@@ -64,7 +64,7 @@ impl Default for CliArgs {
             baseline_dir: String::new(),
             ignore_mismatch: false,
             no_lipsync: false,
-            dummy_bsa: false,
+            dummy_bsa: true,
         }
     }
 }
@@ -145,6 +145,13 @@ fn parse_args() -> Result<CliArgs, String> {
                     cfg.dummy_bsa = true;
                 }
             }
+            "no-dummy-bsa" => {
+                if let Some(v) = inline_val {
+                    cfg.dummy_bsa = !(v.eq_ignore_ascii_case("true") || v == "1");
+                } else {
+                    cfg.dummy_bsa = false;
+                }
+            }
             other => return Err(format!("unknown flag: -{other}")),
         }
         i += 1;
@@ -170,6 +177,7 @@ fn print_usage() {
     println!("  -baseline <dir>      path to baseline Mod/BSA directory (for -phase diff-bsa)");
     println!("  -ignore-mismatch     ignore original BSA size mismatch");
     println!("  -no-lipsync          skip lipsync animation generation during -phase all");
+    println!("  -no-dummy-bsa        keep full voice audio/.lip data in BSAs instead of compact dummies");
 }
 
 fn main() {
