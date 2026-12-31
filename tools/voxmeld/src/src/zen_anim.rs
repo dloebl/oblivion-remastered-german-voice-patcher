@@ -829,81 +829,83 @@ impl ZenAnimTemplate {
             times.len() >= 6 && (*times.last().unwrap() - times[0]) > 1e-6
         };
 
-        let mut key_data_bytes = 0usize;
-        for c in &simplified {
-            if let FacsCurve::Linear { times, .. } = c {
-                if use_u16(times) {
-                    let aligned_times = (times.len() * 2 + 3) & !3;
-                    key_data_bytes += aligned_times + 8 + times.len() * 4;
-                } else {
-                    key_data_bytes += times.len() * 8;
-                }
-            }
-        }
-
-        let mut stream = Vec::with_capacity(desc_table_size + key_data_bytes);
-        let mut data_off = desc_table_size as u32;
+        // Deduplicate identical KeyData blobs across curves in the same asset (e.g. L/R symmetric
+        // .lip curves and cm*_color / wm*_normal wrinkle-map pairs). UE 5.3 DecompressCurves reads
+        // `Buffer + Curve.KeyDataOffset` read-only, so sharing offsets is 100% lossless and shrinks
+        // both uncompressed RAM footprint and .ucas size (enabling Zlib's 32 KB window across siblings).
+        let mut blob_offsets: HashMap<(bool, Vec<u8>), u32> = HashMap::with_capacity(num_curves);
+        let mut key_data_buf: Vec<u8> = Vec::new();
+        let mut desc_buf: Vec<u8> = Vec::with_capacity(desc_table_size);
 
         for c in &simplified {
             match c {
                 FacsCurve::Constant(v) => {
                     let qv = quantize_f32_256(*v);
-                    stream.push(0x01); // RCCF_Constant
-                    stream.push(0x01); // RCKTCF_float32
-                    stream.push(0x04); // RCCE_Constant
-                    stream.push(0x04); // RCCE_Constant
-                    stream.extend_from_slice(&qv.to_le_bytes());
-                    stream.extend_from_slice(&data_off.to_le_bytes());
+                    let cur_off = (desc_table_size + key_data_buf.len()) as u32;
+                    desc_buf.push(0x01); // RCCF_Constant
+                    desc_buf.push(0x01); // RCKTCF_float32
+                    desc_buf.push(0x04); // RCCE_Constant
+                    desc_buf.push(0x04); // RCCE_Constant
+                    desc_buf.extend_from_slice(&qv.to_le_bytes());
+                    desc_buf.extend_from_slice(&cur_off.to_le_bytes());
                 }
-                FacsCurve::Linear { times, .. } => {
+                FacsCurve::Linear { times, values } => {
                     let n = times.len() as i32;
                     let is_u16 = use_u16(times);
-                    stream.push(0x02); // RCCF_Linear
-                    stream.push(if is_u16 { 0x00 } else { 0x01 }); // RCKTCF_uint16 / RCKTCF_float32
-                    stream.push(0x04); // RCCE_Constant
-                    stream.push(0x04); // RCCE_Constant
-                    stream.extend_from_slice(&n.to_le_bytes());
-                    stream.extend_from_slice(&data_off.to_le_bytes());
-                    if is_u16 {
-                        let aligned_times = (times.len() * 2 + 3) & !3;
-                        data_off += (aligned_times + 8 + times.len() * 4) as u32;
+                    let mut blob = Vec::with_capacity(if is_u16 {
+                        ((times.len() * 2 + 3) & !3) + 8 + times.len() * 4
                     } else {
-                        data_off += (times.len() * 8) as u32;
+                        times.len() * 8
+                    });
+                    if is_u16 {
+                        let min_t = times[0];
+                        let delta_t = *times.last().unwrap() - min_t;
+                        let inv_delta = 1.0 / delta_t;
+                        for &t in times {
+                            let norm = ((t - min_t) * inv_delta).clamp(0.0, 1.0);
+                            let q = (norm * 65535.0).round() as u16;
+                            blob.extend_from_slice(&q.to_le_bytes());
+                        }
+                        if times.len() % 2 != 0 {
+                            blob.extend_from_slice(&0u16.to_le_bytes());
+                        }
+                        blob.extend_from_slice(&min_t.to_le_bytes());
+                        blob.extend_from_slice(&delta_t.to_le_bytes());
+                        for &v in values {
+                            blob.extend_from_slice(&quantize_f32_256(v).to_le_bytes());
+                        }
+                    } else {
+                        for &t in times {
+                            blob.extend_from_slice(&t.to_le_bytes());
+                        }
+                        for &v in values {
+                            blob.extend_from_slice(&quantize_f32_256(v).to_le_bytes());
+                        }
                     }
+
+                    let key_off = match blob_offsets.get(&(is_u16, blob.clone())) {
+                        Some(&existing_off) => existing_off,
+                        None => {
+                            let new_off = (desc_table_size + key_data_buf.len()) as u32;
+                            key_data_buf.extend_from_slice(&blob);
+                            blob_offsets.insert((is_u16, blob), new_off);
+                            new_off
+                        }
+                    };
+
+                    desc_buf.push(0x02); // RCCF_Linear
+                    desc_buf.push(if is_u16 { 0x00 } else { 0x01 }); // RCKTCF_uint16 / RCKTCF_float32
+                    desc_buf.push(0x04); // RCCE_Constant
+                    desc_buf.push(0x04); // RCCE_Constant
+                    desc_buf.extend_from_slice(&n.to_le_bytes());
+                    desc_buf.extend_from_slice(&key_off.to_le_bytes());
                 }
             }
         }
 
-        for c in &simplified {
-            if let FacsCurve::Linear { times, values } = c {
-                if use_u16(times) {
-                    let min_t = times[0];
-                    let delta_t = *times.last().unwrap() - min_t;
-                    let inv_delta = 1.0 / delta_t;
-                    for &t in times {
-                        let norm = ((t - min_t) * inv_delta).clamp(0.0, 1.0);
-                        let q = (norm * 65535.0).round() as u16;
-                        stream.extend_from_slice(&q.to_le_bytes());
-                    }
-                    // Align RangeData to 4 bytes (2 zero pad bytes when times.len() is odd).
-                    if times.len() % 2 != 0 {
-                        stream.extend_from_slice(&0u16.to_le_bytes());
-                    }
-                    stream.extend_from_slice(&min_t.to_le_bytes());
-                    stream.extend_from_slice(&delta_t.to_le_bytes());
-                    for &v in values {
-                        stream.extend_from_slice(&quantize_f32_256(v).to_le_bytes());
-                    }
-                } else {
-                    for &t in times {
-                        stream.extend_from_slice(&t.to_le_bytes());
-                    }
-                    for &v in values {
-                        stream.extend_from_slice(&quantize_f32_256(v).to_le_bytes());
-                    }
-                }
-            }
-        }
+        let mut stream = Vec::with_capacity(desc_buf.len() + key_data_buf.len());
+        stream.extend_from_slice(&desc_buf);
+        stream.extend_from_slice(&key_data_buf);
 
         let curve_names: Vec<String> = curves.iter().map(|(n, _)| n.clone()).collect();
         let curve_name_hashes: Vec<u64> = curve_names.iter().map(|n| ue_name_hash(n)).collect();
@@ -1438,6 +1440,40 @@ mod tests {
                     dv[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_keydata_deduplication_shares_offset() {
+        let curve = FacsCurve::Linear {
+            times: vec![0.0, 0.2, 0.5, 0.9, 1.2, 1.5, 2.0],
+            values: vec![0.0, 0.5, 0.1, 0.75, 0.25, 0.5, 0.0],
+        };
+        let enc = ZenAnimTemplate::encode_named_curves(
+            2.0,
+            60,
+            &[
+                ("curve_L".to_string(), curve.clone()),
+                ("curve_R".to_string(), curve.clone()),
+            ],
+        );
+        let off0 = read_u32(&enc.stream_bytes, 8);
+        let off1 = read_u32(&enc.stream_bytes, 20);
+        assert_eq!(off0, off1, "identical curves should share KeyDataOffset");
+        // 2 * 12 descriptor bytes + 1 copy of 7-key u16 blob (16 + 8 + 28 = 52 bytes)
+        assert_eq!(enc.stream_bytes.len(), 24 + 52);
+
+        let dec0 = decode_vanilla_curve(&enc.stream_bytes, 0, 2.0, 2.0, 1.0).unwrap();
+        let dec1 = decode_vanilla_curve(&enc.stream_bytes, 12, 2.0, 2.0, 1.0).unwrap();
+        match (dec0, dec1) {
+            (
+                FacsCurve::Linear { times: t0, values: v0 },
+                FacsCurve::Linear { times: t1, values: v1 },
+            ) => {
+                assert_eq!(t0, t1);
+                assert_eq!(v0, v1);
+            }
+            _ => panic!("expected Linear curves"),
         }
     }
 }
