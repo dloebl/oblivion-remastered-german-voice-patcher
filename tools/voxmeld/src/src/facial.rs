@@ -18,7 +18,7 @@ use crate::bsa;
 use crate::config::Config;
 use crate::facs;
 use crate::iostore::{
-    self, IoStoreWriter, VanillaFacialEntry, FACIAL_MOUNT_POINT,
+    self, IoStoreWriter, PackedPackageMeta, VanillaFacialEntry, FACIAL_MOUNT_POINT,
 };
 use crate::lip;
 use crate::mapping::{self, OriginalEntry};
@@ -37,11 +37,9 @@ struct FacialJob {
     targets: Vec<VanillaFacialEntry>,
 }
 
-struct CompressedPackage {
-    rel_path: String,
-    package_id: u64,
-    uncomp_len: u64,
-    chunk_hash: [u8; 20],
+struct CompressedBatch {
+    packages: Vec<PackedPackageMeta>,
+    total_uncomp_len: u64,
     blocks: Vec<(Vec<u8>, u32, u8)>,
 }
 
@@ -253,7 +251,7 @@ pub fn run_phase_lipsync(
     )?;
 
     let job_iter = Arc::new(Mutex::new(jobs.into_iter()));
-    let (tx, rx) = sync_channel::<Result<Vec<CompressedPackage>, String>>(workers * 2);
+    let (tx, rx) = sync_channel::<Result<CompressedBatch, String>>(workers * 2);
     let done_targets = Arc::new(AtomicUsize::new(0));
     let parse_errs = Arc::new(AtomicUsize::new(0));
     let custom_dir_arc = Arc::new(custom_dir);
@@ -335,13 +333,17 @@ pub fn run_phase_lipsync(
                         match ucas_index
                             .read_chunk(uf, first_target.chunk_off, first_target.chunk_len)
                             .and_then(|raw| {
-                                ZenAnimTemplate::extract_vanilla_upper_curves(
+                                ZenAnimTemplate::extract_vanilla_facial_context(
                                     &raw,
                                     facs_anim.sequence_length,
                                 )
                             }) {
-                            Ok(upper) if !upper.is_empty() => {
-                                ZenAnimTemplate::encode_hybrid_curves(&facs_anim, upper)
+                            Ok(ctx)
+                                if !ctx.upper_curves.is_empty()
+                                    || !ctx.mouth_mood_curves.is_empty()
+                                    || ctx.jaw_open_p95.is_some() =>
+                            {
+                                ZenAnimTemplate::encode_hybrid_curves(&facs_anim, ctx)
                             }
                             _ => ZenAnimTemplate::encode_curves(&facs_anim),
                         }
@@ -349,22 +351,33 @@ pub fn run_phase_lipsync(
                         ZenAnimTemplate::encode_curves(&facs_anim)
                     };
 
-                    let mut batch = Vec::with_capacity(job.targets.len());
+                    let mut packages = Vec::with_capacity(job.targets.len());
+                    let mut batch_buf = Vec::new();
                     for t in job.targets {
                         let uasset = template.build_uasset(&t.package_path, &t.asset_name, &encoded);
+                        let local_offset = batch_buf.len() as u64;
                         let uncomp_len = uasset.len() as u64;
                         let chunk_hash = IoStoreWriter::chunk_hash_20(&uasset);
-                        let blocks = IoStoreWriter::compress_chunk_blocks(&uasset, true);
-                        batch.push(CompressedPackage {
+                        batch_buf.extend_from_slice(&uasset);
+                        packages.push(PackedPackageMeta {
                             rel_path: t.rel_path,
                             package_id: t.package_id,
+                            local_offset,
                             uncomp_len,
                             chunk_hash,
-                            blocks,
                         });
                     }
+                    let total_uncomp_len = batch_buf.len() as u64;
+                    let blocks = IoStoreWriter::compress_chunk_blocks(&batch_buf, true);
 
-                    if tx.send(Ok(batch)).is_err() {
+                    if tx
+                        .send(Ok(CompressedBatch {
+                            packages,
+                            total_uncomp_len,
+                            blocks,
+                        }))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -380,28 +393,25 @@ pub fn run_phase_lipsync(
         };
         for msg in rx {
             let batch = msg?;
-            for pkg in batch {
-                writer.write_package_precompressed(
-                    pkg.rel_path,
-                    pkg.package_id,
-                    pkg.uncomp_len,
-                    pkg.chunk_hash,
-                    &pkg.blocks,
-                )?;
-                let n = done_targets.fetch_add(1, Ordering::Relaxed) + 1;
-                if last_print.elapsed() >= interval || n == total_targets {
-                    let pct = (n * 100) / total_targets.max(1);
-                    board.update(
-                        row,
-                        format!(
-                            "{n}/{total_targets} ({pct}%) | {:.1} MB ucas | {} err | {}",
-                            (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
-                            parse_errs.load(Ordering::Relaxed),
-                            fmt_duration(t0.elapsed())
-                        ),
-                    );
-                    last_print = Instant::now();
-                }
+            let batch_count = batch.packages.len();
+            writer.write_package_batch_precompressed(
+                batch.packages,
+                batch.total_uncomp_len,
+                &batch.blocks,
+            )?;
+            let n = done_targets.fetch_add(batch_count, Ordering::Relaxed) + batch_count;
+            if last_print.elapsed() >= interval || n == total_targets {
+                let pct = (n * 100) / total_targets.max(1);
+                board.update(
+                    row,
+                    format!(
+                        "{n}/{total_targets} ({pct}%) | {:.1} MB ucas | {} err | {}",
+                        (writer.ucas_bytes_written() as f64) / (1024.0 * 1024.0),
+                        parse_errs.load(Ordering::Relaxed),
+                        fmt_duration(t0.elapsed())
+                    ),
+                );
+                last_print = Instant::now();
             }
         }
         Ok(())

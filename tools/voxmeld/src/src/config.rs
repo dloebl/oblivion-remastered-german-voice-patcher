@@ -431,8 +431,8 @@ mod tests {
         assert!(!cfg.version.is_empty());
         assert_eq!(cfg.opus_bitrate, DEFAULT_OPUS_BITRATE);
         assert_eq!(cfg.opus_gain_db, DEFAULT_OPUS_GAIN_DB);
-        assert_eq!(cfg.amounts.expected_amount_audios, 47956);
-        assert_eq!(cfg.amounts.expected_amount_audios_with_dlc, 48008);
+        assert_eq!(cfg.amounts.expected_amount_audios, 48073);
+        assert_eq!(cfg.amounts.expected_amount_audios_with_dlc, 48125);
     }
 
     #[test]

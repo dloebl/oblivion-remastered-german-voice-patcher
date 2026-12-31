@@ -22,7 +22,7 @@ use crate::zlib::compress_zlib;
 pub const UTOC_MAGIC: &[u8; 16] = b"-==--==--==--==-";
 pub const UTOC_VERSION_UE53: u8 = 5;
 pub const UTOC_HEADER_SIZE: u32 = 144;
-pub const COMP_BLOCK_SIZE: u32 = 65536;
+pub const COMP_BLOCK_SIZE: u32 = 131072;
 pub const COMP_METHOD_NAME_LEN: u32 = 32;
 
 pub const CHUNK_TYPE_EXPORT_BUNDLE_DATA: u8 = 1;
@@ -403,6 +403,15 @@ struct CompBlock {
     method: u8, // 0 = None, 1 = Zlib
 }
 
+/// Descriptor for one `.uasset` packed inside a shared multi-chunk compression batch.
+pub struct PackedPackageMeta {
+    pub rel_path: String,
+    pub package_id: u64,
+    pub local_offset: u64,
+    pub uncomp_len: u64,
+    pub chunk_hash: [u8; 20],
+}
+
 /// Streams Zen `.uasset` chunks into a UE 5.3 IoStore container (`.utoc` + `.ucas` + `.pak` stub).
 pub struct IoStoreWriter {
     base_path: std::path::PathBuf,
@@ -501,6 +510,45 @@ impl IoStoreWriter {
             rel_path: Some(rel_path),
             package_id: Some(package_id),
         });
+        Ok(())
+    }
+
+    /// Writes multiple `.uasset` packages packed contiguously into shared 64 KB Zlib blocks.
+    /// UE 5.3's `IoDispatcherFileBackend` resolves each chunk via `Offset / BlockSize` and
+    /// `Offset % BlockSize`, so sibling targets sharing identical curve streams deduplicate
+    /// naturally inside Zlib's 32 KB LZ77 window.
+    pub fn write_package_batch_precompressed(
+        &mut self,
+        packages: Vec<PackedPackageMeta>,
+        total_uncomp_len: u64,
+        precomp_blocks: &[(Vec<u8>, u32, u8)],
+    ) -> Result<(), String> {
+        if packages.is_empty() {
+            return Ok(());
+        }
+        let batch_base = self.uncomp_cursor;
+        let mut is_compressed = false;
+        for (bytes, uncomp_size, method) in precomp_blocks {
+            if *method != 0 {
+                is_compressed = true;
+            }
+            self.write_block(bytes, *uncomp_size, *method)?;
+        }
+        let aligned =
+            (total_uncomp_len.div_ceil(u64::from(COMP_BLOCK_SIZE))) * u64::from(COMP_BLOCK_SIZE);
+        self.uncomp_cursor += aligned;
+
+        for pkg in packages {
+            self.chunks.push(PendingChunk {
+                chunk_id: make_chunk_id(pkg.package_id, CHUNK_TYPE_EXPORT_BUNDLE_DATA),
+                uncomp_offset: batch_base + pkg.local_offset,
+                uncomp_len: pkg.uncomp_len,
+                chunk_hash: pkg.chunk_hash,
+                is_compressed,
+                rel_path: Some(pkg.rel_path),
+                package_id: Some(pkg.package_id),
+            });
+        }
         Ok(())
     }
 

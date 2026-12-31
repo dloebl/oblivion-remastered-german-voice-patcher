@@ -10,6 +10,7 @@
 
 pub const LIP_FPS: f32 = 30.0;
 pub const LIP_CHANNELS: usize = 33;
+const MAX_LIP_FRAMES: usize = 1_000_000;
 
 /// Decoded Oblivion `.lip` facial animation track at 30 FPS.
 #[derive(Debug, Clone)]
@@ -30,25 +31,20 @@ impl LipData {
     }
 }
 
-/// Parses a binary Oblivion `.lip` file (both standard 12-byte header and headerless `0xFF` variants).
+/// Parses a binary Oblivion `.lip` file (standard 12-byte v1 header or headerless RLE variant).
 pub fn parse_lip(data: &[u8]) -> Result<LipData, String> {
     if data.is_empty() {
         return Err("empty .lip file".to_string());
     }
 
-    let (payload_start, is_packed) = if data[0] == 0xFF {
-        // Rare headerless variant starting directly with 0xFF + RLE stream.
-        (1usize, true)
-    } else {
-        if data.len() < 12 {
-            return Err(format!("truncated .lip header ({} bytes)", data.len()));
-        }
-        let version = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let (payload_start, is_packed) = if data.len() >= 12
+        && u32::from_le_bytes(data[0..4].try_into().unwrap()) == 1
+    {
         let packed = u32::from_le_bytes(data[8..12].try_into().unwrap());
-        if version != 1 {
-            return Err(format!("unsupported .lip version {version}"));
-        }
         (12usize, packed != 0)
+    } else {
+        // Headerless RLE variant: single leading marker byte followed directly by zero-RLE payload.
+        (1usize, true)
     };
 
     let unpacked: Vec<u8> = if is_packed {
@@ -56,7 +52,7 @@ pub fn parse_lip(data: &[u8]) -> Result<LipData, String> {
             let sz = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
             sz.min(8 * 1024 * 1024)
         } else {
-            data.len().saturating_mul(4)
+            data.len().saturating_mul(4).min(8 * 1024 * 1024)
         };
         let mut out = Vec::with_capacity(hint);
         let mut i = payload_start;
@@ -86,6 +82,9 @@ pub fn parse_lip(data: &[u8]) -> Result<LipData, String> {
     }
 
     let num_frames = u32::from_le_bytes(unpacked[0..4].try_into().unwrap()) as usize;
+    if num_frames > MAX_LIP_FRAMES {
+        return Err(format!("invalid .lip frame count ({num_frames})"));
+    }
     let frame_offset = i32::from_le_bytes(unpacked[4..8].try_into().unwrap());
 
     let frame_bytes = LIP_CHANNELS * 4; // 132 bytes per frame
@@ -211,6 +210,51 @@ mod tests {
         assert!((parsed.frames[0][0] - 0.5).abs() < 1e-6);
         assert!((parsed.frames[1][2] - 0.75).abs() < 1e-6);
         assert_eq!(parsed.frames[0][1], 0.0);
+    }
+
+    #[test]
+    fn test_parse_lip_headerless_rle() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_le_bytes()); // num_frames
+        raw.extend_from_slice(&(-5i32).to_le_bytes()); // frame_offset
+        let mut f0 = [0.0f32; LIP_CHANNELS];
+        f0[6] = 0.625; // Eh
+        for v in f0 {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut file = vec![0x02u8]; // non-v1 leading marker byte
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == 0 {
+                let mut run = 0usize;
+                while i + run < raw.len() && raw[i + run] == 0 && run < 65535 {
+                    run += 1;
+                }
+                file.push(0x00);
+                file.extend_from_slice(&(run as u16).to_le_bytes());
+                i += run;
+            } else {
+                file.push(raw[i]);
+                i += 1;
+            }
+        }
+
+        let parsed = parse_lip(&file).unwrap();
+        assert_eq!(parsed.frame_offset, -5);
+        assert_eq!(parsed.frames.len(), 1);
+        assert!((parsed.frames[0][6] - 0.625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_lip_rejects_excessive_frames() {
+        let mut file = Vec::new();
+        file.extend_from_slice(&1u32.to_le_bytes()); // version
+        file.extend_from_slice(&8u32.to_le_bytes()); // unpacked size
+        file.extend_from_slice(&0u32.to_le_bytes()); // unpacked
+        file.extend_from_slice(&((MAX_LIP_FRAMES as u32) + 1).to_le_bytes());
+        file.extend_from_slice(&0i32.to_le_bytes());
+        assert!(parse_lip(&file).is_err());
     }
 
     #[test]
