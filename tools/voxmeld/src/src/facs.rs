@@ -50,6 +50,10 @@ pub const FACS_CURVE_NAMES: &[&str] = &[
 
 pub const NUM_FACS_CURVES: usize = FACS_CURVE_NAMES.len();
 
+/// Linear fade-out tail appended after the final `.lip` frame (6 frames = 0.20s at 30 FPS).
+const LIP_FADEOUT_FRAMES: usize = 6;
+const LIP_FADEOUT_SECS: f32 = (LIP_FADEOUT_FRAMES as f32) / LIP_FPS;
+
 // Curve indices matching `FACS_CURVE_NAMES`:
 const BROW_RAISE_IN_L: usize = 0;
 const BROW_RAISE_IN_R: usize = 1;
@@ -125,37 +129,27 @@ pub fn map_lip_to_facs(lip: &LipData) -> FacsAnimation {
         };
     }
 
-    // Do not shift earlier by negative `frame_offset`: in UE5 this trims 0.15-0.37s off
-    // the end of dialogue lines, causing lips to stop before the final syllable finishes.
-    let mut times = Vec::with_capacity(raw_frames.len());
-    let mut sampled: Vec<[f32; NUM_FACS_CURVES]> = Vec::with_capacity(raw_frames.len());
+    // Start frame 0 at t = 0.0 (matching audio start) without shifting by `frame_offset`,
+    // then append a 0.20s linear fade-out to neutral after the final `.lip` frame so
+    // animations close smoothly without attenuating the final syllable.
+    let n = raw_frames.len();
+    let mut times = Vec::with_capacity(n + 1);
+    let mut sampled: Vec<[f32; NUM_FACS_CURVES]> = Vec::with_capacity(n);
 
-    let pos_offset = lip.frame_offset.max(0) as usize;
     for (i, ch) in raw_frames.iter().enumerate() {
-        let t = ((i + pos_offset) as f32) / LIP_FPS;
-        times.push(t);
+        times.push((i as f32) / LIP_FPS);
         sampled.push(map_single_frame(ch));
     }
 
-    if sampled.is_empty() {
-        for (i, ch) in raw_frames.iter().enumerate() {
-            times.push((i as f32) / LIP_FPS);
-            sampled.push(map_single_frame(ch));
-        }
-    }
-
-    let n = sampled.len();
-    let seq_len = if n > 1 {
-        (*times.last().unwrap()).max(1.0 / LIP_FPS)
-    } else {
-        1.0 / LIP_FPS
-    };
+    let t_end = ((n - 1) as f32) / LIP_FPS + LIP_FADEOUT_SECS;
+    times.push(t_end);
+    let seq_len = t_end.max(1.0 / LIP_FPS);
 
     // Light 3-tap temporal smoothing (0.2 / 0.6 / 0.2) per curve to eliminate frame jitter
     // while preserving crisp bilabial/plosive closures.
     let mut curves = Vec::with_capacity(NUM_FACS_CURVES);
     let mut col = vec![0.0f32; n];
-    let mut smooth = vec![0.0f32; n];
+    let mut smooth = vec![0.0f32; n + 1];
 
     for c in 0..NUM_FACS_CURVES {
         let mut max_v = 0.0f32;
@@ -179,18 +173,10 @@ pub fn map_lip_to_facs(lip: &LipData) -> FacsAnimation {
             }
             smooth[n - 1] = col[n - 1];
         } else {
-            smooth.copy_from_slice(&col);
+            smooth[..n].copy_from_slice(&col);
         }
-
-        // Smoothly taper the last ~3 frames (~0.10s) to 0.0 so animations never end
-        // stuck on a non-zero jawOpen/lip pose after dialogue audio finishes.
-        if n >= 3 {
-            smooth[n - 3] *= 0.66;
-            smooth[n - 2] *= 0.33;
-            smooth[n - 1] = 0.0;
-        } else if n >= 1 {
-            smooth[n - 1] = 0.0;
-        }
+        // Final fade-out keyframe at t_end returns the pose cleanly to 0.0.
+        smooth[n] = 0.0;
 
         // Reduce keyframes via Ramer-Douglas-Peucker with tolerance epsilon = 0.006.
         let (rt, rv) = reduce_linear_curve(&times, &smooth, 0.006);
@@ -206,7 +192,7 @@ pub fn map_lip_to_facs(lip: &LipData) -> FacsAnimation {
 
     FacsAnimation {
         sequence_length: seq_len,
-        num_frames: n,
+        num_frames: n + LIP_FADEOUT_FRAMES,
         curves,
     }
 }
@@ -440,5 +426,35 @@ mod tests {
         assert!(matches!(anim.curves[JAW_OPEN], FacsCurve::Linear { .. }));
         assert!(matches!(anim.curves[TONGUE_OUT], FacsCurve::Constant(v) if v == 0.0));
         assert!(matches!(anim.curves[BROW_RAISE_IN_L], FacsCurve::Linear { .. }));
+    }
+
+    #[test]
+    fn test_positive_frame_offset_and_fadeout_tail() {
+        let mut frames = vec![[0.0f32; 33]; 10];
+        frames[0][0] = 0.8; // Aah at start
+        frames[9][0] = 0.8; // Aah on final syllable
+        let lip = LipData {
+            frame_offset: 5,
+            frames,
+        };
+        let anim = map_lip_to_facs(&lip);
+        let expected_len = (9.0 / LIP_FPS) + LIP_FADEOUT_SECS;
+        assert!((anim.sequence_length - expected_len).abs() < 1e-5);
+        assert_eq!(anim.num_frames, 10 + LIP_FADEOUT_FRAMES);
+
+        match &anim.curves[JAW_OPEN] {
+            FacsCurve::Linear { times, values } => {
+                // Positive frame_offset must not delay frame 0.
+                assert!((times[0] - 0.0).abs() < 1e-5);
+                assert!(values[0] > 0.3);
+                // Final syllable stays open at t_last = 9/30 and fades to 0.0 at t_end.
+                let last_idx = times.len() - 1;
+                assert!((times[last_idx] - expected_len).abs() < 1e-5);
+                assert!((values[last_idx] - 0.0).abs() < 1e-5);
+                assert!((times[last_idx - 1] - (9.0 / LIP_FPS)).abs() < 1e-5);
+                assert!(values[last_idx - 1] > 0.3);
+            }
+            _ => panic!("expected linear jawOpen curve"),
+        }
     }
 }
