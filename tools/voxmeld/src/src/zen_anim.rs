@@ -252,6 +252,15 @@ fn decode_vanilla_curve(
     }
 }
 
+/// Quantizes a blendshape value to a binary `1/256` grid (`(v * 256).round() / 256`,
+/// max error <= 0.00195). Because powers of two are exact in IEEE-754 `f32`, the bottom
+/// 15 mantissa bits become zero, dramatically improving Zlib compression with zero
+/// format changes and invisible visual difference.
+#[inline]
+fn quantize_f32_256(v: f32) -> f32 {
+    (v * 256.0).round() * (1.0 / 256.0)
+}
+
 fn curve_max_abs(curve: &FacsCurve) -> f32 {
     match curve {
         FacsCurve::Constant(v) => v.abs(),
@@ -838,11 +847,12 @@ impl ZenAnimTemplate {
         for c in &simplified {
             match c {
                 FacsCurve::Constant(v) => {
+                    let qv = quantize_f32_256(*v);
                     stream.push(0x01); // RCCF_Constant
                     stream.push(0x01); // RCKTCF_float32
                     stream.push(0x04); // RCCE_Constant
                     stream.push(0x04); // RCCE_Constant
-                    stream.extend_from_slice(&v.to_le_bytes());
+                    stream.extend_from_slice(&qv.to_le_bytes());
                     stream.extend_from_slice(&data_off.to_le_bytes());
                 }
                 FacsCurve::Linear { times, .. } => {
@@ -882,14 +892,14 @@ impl ZenAnimTemplate {
                     stream.extend_from_slice(&min_t.to_le_bytes());
                     stream.extend_from_slice(&delta_t.to_le_bytes());
                     for &v in values {
-                        stream.extend_from_slice(&v.to_le_bytes());
+                        stream.extend_from_slice(&quantize_f32_256(v).to_le_bytes());
                     }
                 } else {
                     for &t in times {
                         stream.extend_from_slice(&t.to_le_bytes());
                     }
                     for &v in values {
-                        stream.extend_from_slice(&v.to_le_bytes());
+                        stream.extend_from_slice(&quantize_f32_256(v).to_le_bytes());
                     }
                 }
             }
@@ -1421,7 +1431,12 @@ mod tests {
             assert_eq!(ot.len(), dt.len());
             for i in 0..ot.len() {
                 assert!((ot[i] - dt[i]).abs() < 1e-4, "time mismatch: {} vs {}", ot[i], dt[i]);
-                assert!((ov[i] - dv[i]).abs() < 1e-6, "val mismatch: {} vs {}", ov[i], dv[i]);
+                assert!(
+                    (ov[i] - dv[i]).abs() <= (1.0 / 512.0) + 1e-5,
+                    "val mismatch: {} vs {}",
+                    ov[i],
+                    dv[i]
+                );
             }
         }
     }
