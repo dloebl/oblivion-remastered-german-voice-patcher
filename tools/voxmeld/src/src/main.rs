@@ -613,7 +613,6 @@ struct ResolvedBnk {
 
 struct PreparedBnk {
     out_path: String,
-    wem_out_path: String,
     data: Vec<u8>,
     sha1: [u8; 20],
     zlib_data: Vec<u8>,
@@ -624,6 +623,7 @@ struct EncodedResult {
     audio_name: String,
     wem_data: Vec<u8>,
     wem_sha1: [u8; 20],
+    wem_out_paths: Vec<String>,
     bnks: Vec<PreparedBnk>,
     err: Option<String>,
 }
@@ -834,12 +834,14 @@ fn run_phase_pak(
                             audio_name: j.audio_name,
                             wem_data: Vec::new(),
                             wem_sha1: [0u8; 20],
+                            wem_out_paths: Vec::new(),
                             bnks: Vec::new(),
                             err: Some(e),
                         },
                         Ok(wem_data) => {
                             let wem_sha1 = sha1_digest(&wem_data);
-                            let mut bnks = Vec::with_capacity(j.targets.len());
+                            let mut wem_out_paths = Vec::with_capacity(j.targets.len());
+                            let mut bnks = Vec::new();
                             let mut target_err = None;
                             for rt in &j.targets {
                                 let entry = &game_pak_ref.entries[&rt.pak_key];
@@ -850,23 +852,31 @@ fn run_phase_pak(
                                         break;
                                     }
                                     Ok(raw_bnk) => {
-                                        if let Ok((patched_bnk, media_id)) =
-                                            bnk::patch(&raw_bnk, wem_data.len() as u32)
+                                        if let Ok((codec, media_id, _)) =
+                                            bnk::read_reference(&raw_bnk)
                                         {
-                                            let bnk_sha1 = sha1_digest(&patched_bnk);
-                                            let zlib_data = compress_zlib(&patched_bnk);
-                                            let zlib_sha1 = sha1_digest(&zlib_data);
-                                            bnks.push(PreparedBnk {
-                                                out_path: rt.out_path.clone(),
-                                                wem_out_path: bnk::media_out_path(
-                                                    media_id,
-                                                    rt.is_video,
-                                                ),
-                                                data: patched_bnk,
-                                                sha1: bnk_sha1,
-                                                zlib_data,
-                                                zlib_sha1,
-                                            });
+                                            wem_out_paths
+                                                .push(bnk::media_out_path(media_id, rt.is_video));
+                                            // Only emit a patched .bnk when the vanilla codec
+                                            // differs from Opus (e.g. PCM intro/outro videos).
+                                            // Vanilla voice BNKs already use CODEC_OPUS and load
+                                            // external .wem files with their actual PAK size.
+                                            if codec != bnk::CODEC_OPUS {
+                                                if let Ok((patched_bnk, _)) =
+                                                    bnk::patch(&raw_bnk, wem_data.len() as u32)
+                                                {
+                                                    let bnk_sha1 = sha1_digest(&patched_bnk);
+                                                    let zlib_data = compress_zlib(&patched_bnk);
+                                                    let zlib_sha1 = sha1_digest(&zlib_data);
+                                                    bnks.push(PreparedBnk {
+                                                        out_path: rt.out_path.clone(),
+                                                        data: patched_bnk,
+                                                        sha1: bnk_sha1,
+                                                        zlib_data,
+                                                        zlib_sha1,
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -875,6 +885,7 @@ fn run_phase_pak(
                                 audio_name: j.audio_name,
                                 wem_data,
                                 wem_sha1,
+                                wem_out_paths,
                                 bnks,
                                 err: target_err,
                             }
@@ -919,15 +930,17 @@ fn run_phase_pak(
                     pb.zlib_sha1,
                 )
                 .map_err(|e| format!("write bnk {}: {e}", pb.out_path))?;
-                let wem_key = pb.wem_out_path.to_lowercase();
+                written_bnks += 1;
+            }
+            for wem_out_path in r.wem_out_paths {
+                let wem_key = wem_out_path.to_lowercase();
                 if written_media.insert(wem_key) {
-                    pw.write_file_prehashed(&pb.wem_out_path, &r.wem_data, r.wem_sha1)
-                        .map_err(|e| format!("write wem {}: {e}", pb.wem_out_path))?;
+                    pw.write_file_prehashed(&wem_out_path, &r.wem_data, r.wem_sha1)
+                        .map_err(|e| format!("write wem {wem_out_path}: {e}"))?;
                     written_wems += 1;
                 } else {
                     skipped_wems += 1;
                 }
-                written_bnks += 1;
             }
             if last_print.elapsed() >= interval || n == total {
                 let pct = (n * 100) / total.max(1);
@@ -963,11 +976,17 @@ fn run_phase_verify(pak_path: &Path) -> Result<(), String> {
     let r = pak::Reader::open(pak_path)?;
 
     let mut checked = 0usize;
+    let mut wems = 0usize;
     let mut missing = 0usize;
     let mut size_mismatch = 0usize;
 
     for e in r.entries.values() {
-        if !e.path.to_lowercase().ends_with(".bnk") {
+        let lower = e.path.to_lowercase();
+        if lower.ends_with(".wem") {
+            wems += 1;
+            continue;
+        }
+        if !lower.ends_with(".bnk") {
             continue;
         }
         let data = r
@@ -975,7 +994,7 @@ fn run_phase_verify(pak_path: &Path) -> Result<(), String> {
             .map_err(|err| format!("read {}: {err}", e.path))?;
         let (_, media_id, file_size) = bnk::read_reference(&data)
             .map_err(|err| format!("parse {}: {err}", e.path))?;
-        let is_video = !e.path.to_lowercase().contains("/english(us)/");
+        let is_video = !lower.contains("/english(us)/");
         let wem_key = bnk::media_out_path(media_id, is_video).to_lowercase();
         checked += 1;
         match r.entries.get(&wem_key) {
@@ -989,13 +1008,13 @@ fn run_phase_verify(pak_path: &Path) -> Result<(), String> {
     }
 
     println!(
-        "[VERIFY] {}: checked={checked} missing={missing} sizeMismatch={size_mismatch} ({})",
+        "[VERIFY] {}: bnks={checked} wems={wems} missing={missing} sizeMismatch={size_mismatch} ({})",
         pak_path.display(),
         fmt_duration(t0.elapsed())
     );
-    if missing > 0 || size_mismatch > 0 {
+    if wems == 0 || missing > 0 || size_mismatch > 0 {
         return Err(format!(
-            "verification failed: missing={missing} sizeMismatch={size_mismatch}"
+            "verification failed: wems={wems} missing={missing} sizeMismatch={size_mismatch}"
         ));
     }
     Ok(())
