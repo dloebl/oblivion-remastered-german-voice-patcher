@@ -6,7 +6,7 @@
 //! then emits `FAnimCurveCompressionCodec_CompressedRichCurve` (`RCCF_Linear` / `RCCF_Constant`)
 //! streams for each localized dialogue line.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::cityhash::{ue_name_hash, ue_package_id};
 use crate::facs::{FacsAnimation, FacsCurve, FACS_CURVE_NAMES, NUM_FACS_CURVES};
@@ -64,6 +64,18 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
+/// Sentence-level facial context extracted from a vanilla Oblivion Remastered `.uasset`.
+#[derive(Debug, Clone, Default)]
+pub struct VanillaFacialContext {
+    /// Time-scaled upper-face expression curves & upper-face wrinkle maps.
+    pub upper_curves: Vec<(String, FacsCurve)>,
+    /// Low-pass filtered (sentence-level mood) mouth corner / dimple curves,
+    /// time-scaled to `target_len`.
+    pub mouth_mood_curves: Vec<(String, FacsCurve)>,
+    /// 95th percentile of vanilla `CTRL_expressions_jawOpen` (for whisper-vs-shout scaling).
+    pub jaw_open_p95: Option<f32>,
+}
+
 /// Returns true for vanilla upper-face expression curves (eyes, brows, cheeks, nose, neck)
 /// and upper-face wrinkle maps that should be preserved and time-scaled onto German dialogue.
 pub fn is_vanilla_upper_face_curve(name: &str) -> bool {
@@ -88,6 +100,151 @@ pub fn is_vanilla_upper_face_curve(name: &str) -> bool {
         return is_upper && !is_lower;
     }
     false
+}
+
+/// Returns true for vanilla lower-face curves that carry slow sentence-level mood
+/// (smiling, frowning, dimpling) suitable for low-pass filtering without English lip-desync.
+pub fn is_vanilla_mouth_mood_curve(name: &str) -> bool {
+    matches!(
+        name,
+        "CTRL_expressions_mouthCornerPullL"
+            | "CTRL_expressions_mouthCornerPullR"
+            | "CTRL_expressions_mouthCornerDepressL"
+            | "CTRL_expressions_mouthCornerDepressR"
+            | "CTRL_expressions_mouthDimpleL"
+            | "CTRL_expressions_mouthDimpleR"
+    )
+}
+
+/// Zero-phase triangular time-domain low-pass filter (`half_win` seconds on each side)
+/// to strip rapid English syllable motion and keep only the slow sentence-level mood.
+fn low_pass_mood(times: &[f32], values: &[f32], half_win: f32, weight: f32) -> Vec<f32> {
+    let n = times.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let ti = times[i];
+        let mut wsum = 0.0f32;
+        let mut vsum = 0.0f32;
+        // Walk backwards within half_win.
+        let mut j = i;
+        loop {
+            let dt = (ti - times[j]).abs();
+            if dt > half_win {
+                break;
+            }
+            let w = 1.0 - (dt / half_win);
+            wsum += w;
+            vsum += w * values[j];
+            if j == 0 {
+                break;
+            }
+            j -= 1;
+        }
+        // Walk forwards within half_win.
+        for k in (i + 1)..n {
+            let dt = (times[k] - ti).abs();
+            if dt > half_win {
+                break;
+            }
+            let w = 1.0 - (dt / half_win);
+            wsum += w;
+            vsum += w * values[k];
+        }
+        let smoothed = if wsum > 0.0 { vsum / wsum } else { values[i] };
+        out.push((smoothed * weight).max(0.0));
+    }
+    out
+}
+
+/// Evaluates a `FacsCurve` at timestamp `t` via linear interpolation.
+fn eval_curve(curve: &FacsCurve, t: f32) -> f32 {
+    match curve {
+        FacsCurve::Constant(v) => *v,
+        FacsCurve::Linear { times, values } => {
+            if times.is_empty() {
+                return 0.0;
+            }
+            if t <= times[0] {
+                return values[0];
+            }
+            let last = times.len() - 1;
+            if t >= times[last] {
+                return values[last];
+            }
+            let idx = times.partition_point(|&x| x < t);
+            if idx == 0 {
+                return values[0];
+            }
+            let t0 = times[idx - 1];
+            let t1 = times[idx];
+            let dt = t1 - t0;
+            if dt <= 1e-6 {
+                return values[idx];
+            }
+            let alpha = (t - t0) / dt;
+            values[idx - 1] + alpha * (values[idx] - values[idx - 1])
+        }
+    }
+}
+
+/// Decodes one curve descriptor from a UE 5.3 `CompressedCurveByteStream` into time-scaled
+/// `(times, values)` or a constant value.
+fn decode_vanilla_curve(
+    stream: &[u8],
+    desc_off: usize,
+    en_len: f32,
+    target_len: f32,
+    scale: f32,
+) -> Option<FacsCurve> {
+    if desc_off + 12 > stream.len() {
+        return None;
+    }
+    let cf = stream[desc_off];
+    let kf = stream[desc_off + 1];
+    match cf {
+        1 => Some(FacsCurve::Constant(read_f32(stream, desc_off + 4))),
+        2 | 3 => {
+            let nkeys = read_i32(stream, desc_off + 4);
+            if nkeys <= 0 {
+                return None;
+            }
+            let n = nkeys as usize;
+            let data_off = read_u32(stream, desc_off + 8) as usize;
+            let time_bytes = if kf == 0 { n * 2 } else { n * 4 };
+            let val_stride = if cf == 2 { 4 } else { 12 };
+            let vals_off = data_off + time_bytes;
+            if vals_off + n * val_stride > stream.len() {
+                return None;
+            }
+            let mut times = Vec::with_capacity(n);
+            let mut values = Vec::with_capacity(n);
+            for k in 0..n {
+                let t_raw = if kf == 0 {
+                    let u = u16::from_le_bytes([
+                        stream[data_off + k * 2],
+                        stream[data_off + k * 2 + 1],
+                    ]);
+                    (u as f32 / 65535.0) * en_len
+                } else {
+                    read_f32(stream, data_off + k * 4)
+                };
+                let v = read_f32(stream, vals_off + k * val_stride);
+                times.push((t_raw * scale).clamp(0.0, target_len));
+                values.push(v);
+            }
+            Some(FacsCurve::Linear { times, values })
+        }
+        _ => None,
+    }
+}
+
+fn curve_max_abs(curve: &FacsCurve) -> f32 {
+    match curve {
+        FacsCurve::Constant(v) => v.abs(),
+        FacsCurve::Linear { values, .. } => {
+            values.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()))
+        }
+    }
 }
 
 fn parse_namemap(uasset: &[u8], hdr_size: usize) -> Result<Vec<String>, String> {
@@ -213,12 +370,13 @@ impl ZenAnimTemplate {
         })
     }
 
-    /// Extracts upper-face expression curves and upper-face wrinkle maps from a vanilla
-    /// Oblivion Remastered `.uasset` and time-scales them to `target_len` seconds.
-    pub fn extract_vanilla_upper_curves(
+    /// Extracts upper-face expression curves, upper-face wrinkle maps, low-pass filtered
+    /// mouth-corner mood curves, and vanilla `jawOpen` 95th-percentile energy from a vanilla
+    /// Oblivion Remastered `.uasset`, time-scaled to `target_len` seconds.
+    pub fn extract_vanilla_facial_context(
         uasset: &[u8],
         target_len: f32,
-    ) -> Result<Vec<(String, FacsCurve)>, String> {
+    ) -> Result<VanillaFacialContext, String> {
         if uasset.len() < 128 {
             return Err("vanilla uasset too small".to_string());
         }
@@ -268,73 +426,74 @@ impl ZenAnimTemplate {
         } else {
             1.0
         };
-        let mut out = Vec::new();
+        let mut ctx = VanillaFacialContext::default();
+
+        const MOOD_HALF_WIN_SEC: f32 = 0.50;
+        const MOOD_BLEND_WEIGHT: f32 = 0.45;
 
         for i in 0..num_curves {
             let name_idx = read_u32(payload, names_off + i * 8) as usize;
             let Some(name) = names.get(name_idx) else {
                 continue;
             };
-            if !is_vanilla_upper_face_curve(name) {
-                continue;
-            }
             let desc_off = i * 12;
             if desc_off + 12 > stream.len() {
                 break;
             }
-            let cf = stream[desc_off];
-            let kf = stream[desc_off + 1];
-            match cf {
-                1 => {
-                    // RCCF_Constant
-                    let v = read_f32(stream, desc_off + 4);
-                    if v.abs() >= 0.002 {
-                        out.push((name.clone(), FacsCurve::Constant(v)));
-                    }
-                }
-                2 | 3 => {
-                    // RCCF_Linear (stride 4B/key) or RCCF_Cubic (stride 12B/key: value, arrive, leave)
-                    let nkeys = read_i32(stream, desc_off + 4);
-                    if nkeys <= 0 {
-                        continue;
-                    }
-                    let n = nkeys as usize;
-                    let data_off = read_u32(stream, desc_off + 8) as usize;
-                    let time_bytes = if kf == 0 { n * 2 } else { n * 4 };
-                    let val_stride = if cf == 2 { 4 } else { 12 };
-                    let vals_off = data_off + time_bytes;
-                    if vals_off + n * val_stride > stream.len() {
-                        continue;
-                    }
 
-                    let mut times = Vec::with_capacity(n);
-                    let mut values = Vec::with_capacity(n);
-                    let mut max_abs = 0.0f32;
-                    for k in 0..n {
-                        let t_raw = if kf == 0 {
-                            let u = u16::from_le_bytes([
-                                stream[data_off + k * 2],
-                                stream[data_off + k * 2 + 1],
-                            ]);
-                            (u as f32 / 65535.0) * en_len
-                        } else {
-                            read_f32(stream, data_off + k * 4)
-                        };
-                        let v = read_f32(stream, vals_off + k * val_stride);
-                        if v.abs() > max_abs {
-                            max_abs = v.abs();
+            if name == "CTRL_expressions_jawOpen" {
+                if let Some(curve) =
+                    decode_vanilla_curve(stream, desc_off, en_len, target_len, scale)
+                {
+                    match curve {
+                        FacsCurve::Constant(v) => ctx.jaw_open_p95 = Some(v.max(0.0)),
+                        FacsCurve::Linear { mut values, .. } if !values.is_empty() => {
+                            values.sort_by(|a, b| a.total_cmp(b));
+                            let idx = ((values.len() - 1) * 95) / 100;
+                            ctx.jaw_open_p95 = Some(values[idx].max(0.0));
                         }
-                        times.push((t_raw * scale).clamp(0.0, target_len));
-                        values.push(v);
-                    }
-                    if max_abs >= 0.002 {
-                        out.push((name.clone(), FacsCurve::Linear { times, values }));
+                        _ => {}
                     }
                 }
-                _ => {}
+                continue;
+            }
+
+            if is_vanilla_upper_face_curve(name) {
+                if let Some(curve) =
+                    decode_vanilla_curve(stream, desc_off, en_len, target_len, scale)
+                {
+                    if curve_max_abs(&curve) >= 0.002 {
+                        ctx.upper_curves.push((name.clone(), curve));
+                    }
+                }
+                continue;
+            }
+
+            if is_vanilla_mouth_mood_curve(name) {
+                if let Some(curve) =
+                    decode_vanilla_curve(stream, desc_off, en_len, target_len, scale)
+                {
+                    let mood_curve = match curve {
+                        FacsCurve::Constant(v) => {
+                            let mv = (v * MOOD_BLEND_WEIGHT).max(0.0);
+                            FacsCurve::Constant(mv)
+                        }
+                        FacsCurve::Linear { times, values } => {
+                            let smoothed =
+                                low_pass_mood(&times, &values, MOOD_HALF_WIN_SEC, MOOD_BLEND_WEIGHT);
+                            FacsCurve::Linear {
+                                times,
+                                values: smoothed,
+                            }
+                        }
+                    };
+                    if curve_max_abs(&mood_curve) >= 0.005 {
+                        ctx.mouth_mood_curves.push((name.clone(), mood_curve));
+                    }
+                }
             }
         }
-        Ok(out)
+        Ok(ctx)
     }
 
     /// Encodes an arbitrary list of named curves into UE 5.3
@@ -417,32 +576,107 @@ impl ZenAnimTemplate {
         Self::encode_named_curves(anim.sequence_length, anim.num_frames, &named)
     }
 
-    /// Combines German `.lip`-driven lower-face curves (`jaw*`, `mouth*`, `tongue*`) with
-    /// time-scaled vanilla upper-face expression curves & upper-face wrinkle maps.
+    /// Combines German `.lip`-driven lower-face curves (`jaw*`, `mouth*`, `tongue*`) with:
+    /// - time-scaled vanilla upper-face expression curves & upper-face wrinkle maps,
+    /// - low-pass filtered vanilla mouth-corner / dimple mood curves (blended under `.lip`),
+    /// - gentle `jawOpen` dynamic scaling (`0.75x..1.25x`) from vanilla's 95th-percentile jaw energy.
     pub fn encode_hybrid_curves(
         anim: &FacsAnimation,
-        vanilla_upper: Vec<(String, FacsCurve)>,
+        ctx: VanillaFacialContext,
     ) -> EncodedCurveStream {
         assert_eq!(anim.curves.len(), NUM_FACS_CURVES);
-        let has_vanilla_brows = vanilla_upper
+        let has_vanilla_brows = ctx
+            .upper_curves
             .iter()
             .any(|(n, _)| n.starts_with("CTRL_expressions_brow"));
 
-        let mut merged: Vec<(String, FacsCurve)> =
-            Vec::with_capacity(NUM_FACS_CURVES + vanilla_upper.len());
-        let mut seen: HashSet<String> = HashSet::with_capacity(NUM_FACS_CURVES + vanilla_upper.len());
+        // Gentle whisper-vs-shout jaw amplitude calibration against vanilla's 95th percentile (~0.55 ref).
+        let jaw_scale = ctx
+            .jaw_open_p95
+            .filter(|&p95| p95 > 0.05)
+            .map(|p95| (p95 / 0.55).clamp(0.75, 1.25))
+            .unwrap_or(1.0);
+
+        let mut mood_map: HashMap<String, FacsCurve> =
+            ctx.mouth_mood_curves.into_iter().collect();
+
+        let cap = NUM_FACS_CURVES + ctx.upper_curves.len() + mood_map.len();
+        let mut merged: Vec<(String, FacsCurve)> = Vec::with_capacity(cap);
+        let mut seen: HashSet<String> = HashSet::with_capacity(cap);
 
         // 1. German .lip curves (skip .lip browRaise 0..4 when vanilla provides real brow curves).
         let start_idx = if has_vanilla_brows { 4 } else { 0 };
         for i in start_idx..NUM_FACS_CURVES {
             let name = FACS_CURVE_NAMES[i].to_string();
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let mut curve = anim.curves[i].clone();
+
+            // Apply gentle vanilla jaw energy scaling to jawOpen.
+            if name == "CTRL_expressions_jawOpen" && (jaw_scale - 1.0).abs() > 1e-3 {
+                curve = match curve {
+                    FacsCurve::Constant(v) => FacsCurve::Constant((v * jaw_scale).clamp(0.0, 0.85)),
+                    FacsCurve::Linear { times, values } => FacsCurve::Linear {
+                        times,
+                        values: values
+                            .into_iter()
+                            .map(|v| (v * jaw_scale).clamp(0.0, 0.85))
+                            .collect(),
+                    },
+                };
+            }
+
+            // Blend low-pass vanilla mouth-corner mood softly under German .lip corner curves.
+            if let Some(mood) = mood_map.remove(&name) {
+                curve = match curve {
+                    FacsCurve::Constant(v) => match mood {
+                        FacsCurve::Constant(mv) => {
+                            FacsCurve::Constant((v + mv).clamp(0.0, 0.75))
+                        }
+                        FacsCurve::Linear { times, values } => FacsCurve::Linear {
+                            times,
+                            values: values
+                                .into_iter()
+                                .map(|mv| (v + mv).clamp(0.0, 0.75))
+                                .collect(),
+                        },
+                    },
+                    FacsCurve::Linear { times, values } => {
+                        let blended = times
+                            .iter()
+                            .zip(values.iter())
+                            .map(|(&t, &v)| (v + eval_curve(&mood, t)).clamp(0.0, 0.75))
+                            .collect();
+                        FacsCurve::Linear {
+                            times,
+                            values: blended,
+                        }
+                    }
+                };
+            }
+
+            merged.push((name, curve));
+        }
+
+        // 2. Remaining mood curves not present in .lip (e.g. mouthDimpleL/R), capped at 0.50.
+        let mut extra_mood: Vec<(String, FacsCurve)> = mood_map.into_iter().collect();
+        extra_mood.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, curve) in extra_mood {
             if seen.insert(name.clone()) {
-                merged.push((name, anim.curves[i].clone()));
+                let capped = match curve {
+                    FacsCurve::Constant(v) => FacsCurve::Constant(v.clamp(0.0, 0.50)),
+                    FacsCurve::Linear { times, values } => FacsCurve::Linear {
+                        times,
+                        values: values.into_iter().map(|v| v.clamp(0.0, 0.50)).collect(),
+                    },
+                };
+                merged.push((name, capped));
             }
         }
 
-        // 2. Time-scaled vanilla upper-face expression & wrinkle-map curves.
-        for (name, curve) in vanilla_upper {
+        // 3. Time-scaled vanilla upper-face expression & wrinkle-map curves.
+        for (name, curve) in ctx.upper_curves {
             if seen.insert(name.clone()) {
                 merged.push((name, curve));
             }
@@ -693,5 +927,55 @@ mod tests {
         assert_eq!(enc.stream_bytes.len(), NUM_FACS_CURVES * 12 + 24);
         assert_eq!(enc.stream_bytes[4 * 12], 0x02); // RCCF_Linear
         assert_eq!(enc.stream_bytes[0], 0x01); // RCCF_Constant
+    }
+
+    #[test]
+    fn test_low_pass_mood_smooths_chatter_and_keeps_baseline() {
+        // Constant 0.6 baseline + fast alternating +-0.3 syllable chatter every 0.05s
+        let times: Vec<f32> = (0..40).map(|i| i as f32 * 0.05).collect();
+        let values: Vec<f32> = (0..40)
+            .map(|i| if i % 2 == 0 { 0.9 } else { 0.3 })
+            .collect();
+        let smoothed = low_pass_mood(&times, &values, 0.50, 0.5);
+        // Mid-clip values should converge very close to 0.6 * 0.5 = 0.30
+        for &v in &smoothed[10..30] {
+            assert!((v - 0.30).abs() < 0.03, "expected ~0.30, got {v}");
+        }
+    }
+
+    #[test]
+    fn test_encode_hybrid_curves_mood_and_jaw_scale() {
+        let mut curves = vec![FacsCurve::Constant(0.0); NUM_FACS_CURVES];
+        curves[4] = FacsCurve::Linear {
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![0.0, 0.4, 0.0],
+        };
+        let anim = FacsAnimation {
+            sequence_length: 1.0,
+            num_frames: 30,
+            curves,
+        };
+        let ctx = VanillaFacialContext {
+            upper_curves: vec![(
+                "CTRL_expressions_browRaiseInL".to_string(),
+                FacsCurve::Constant(0.25),
+            )],
+            mouth_mood_curves: vec![
+                (
+                    "CTRL_expressions_mouthCornerPullL".to_string(),
+                    FacsCurve::Constant(0.20),
+                ),
+                (
+                    "CTRL_expressions_mouthDimpleL".to_string(),
+                    FacsCurve::Constant(0.15),
+                ),
+            ],
+            jaw_open_p95: Some(0.80), // loud -> clamps jaw_scale to 1.25x (0.4 * 1.25 = 0.5)
+        };
+        let enc = ZenAnimTemplate::encode_hybrid_curves(&anim, ctx);
+        // 36 lower-face .lip curves (brows 0..4 skipped) + 1 mouthDimpleL + 1 vanilla browRaiseInL = 38
+        assert_eq!(enc.curve_names.len(), 38);
+        assert!(enc.curve_names.iter().any(|n| n == "CTRL_expressions_mouthDimpleL"));
+        assert!(enc.curve_names.iter().any(|n| n == "CTRL_expressions_browRaiseInL"));
     }
 }

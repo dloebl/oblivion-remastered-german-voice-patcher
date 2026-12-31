@@ -335,13 +335,17 @@ pub fn run_phase_lipsync(
                         match ucas_index
                             .read_chunk(uf, first_target.chunk_off, first_target.chunk_len)
                             .and_then(|raw| {
-                                ZenAnimTemplate::extract_vanilla_upper_curves(
+                                ZenAnimTemplate::extract_vanilla_facial_context(
                                     &raw,
                                     facs_anim.sequence_length,
                                 )
                             }) {
-                            Ok(upper) if !upper.is_empty() => {
-                                ZenAnimTemplate::encode_hybrid_curves(&facs_anim, upper)
+                            Ok(ctx)
+                                if !ctx.upper_curves.is_empty()
+                                    || !ctx.mouth_mood_curves.is_empty()
+                                    || ctx.jaw_open_p95.is_some() =>
+                            {
+                                ZenAnimTemplate::encode_hybrid_curves(&facs_anim, ctx)
                             }
                             _ => ZenAnimTemplate::encode_curves(&facs_anim),
                         }
