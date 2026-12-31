@@ -1025,7 +1025,10 @@ impl ZenAnimTemplate {
                 };
             }
 
-            merged.push((name, curve));
+            // Omit curves that are effectively zero (< 0.005); UE 5.3 evaluates omitted curves as 0.0.
+            if curve_max_abs(&curve) >= 0.005 {
+                merged.push((name, curve));
+            }
         }
 
         // 2. Remaining mood curves not present in .lip (e.g. mouthDimpleL/R), capped at 0.50.
@@ -1040,7 +1043,9 @@ impl ZenAnimTemplate {
                         values: values.into_iter().map(|v| v.clamp(0.0, 0.50)).collect(),
                     },
                 };
-                merged.push((name, capped));
+                if curve_max_abs(&capped) >= 0.005 {
+                    merged.push((name, capped));
+                }
             }
         }
 
@@ -1049,9 +1054,17 @@ impl ZenAnimTemplate {
 
         // 4. Time-scaled vanilla upper-face expression & wrinkle-map curves.
         for (name, curve) in ctx.upper_curves {
-            if seen.insert(name.clone()) {
+            if seen.insert(name.clone()) && curve_max_abs(&curve) >= 0.005 {
                 merged.push((name, curve));
             }
+        }
+
+        // Always keep at least one curve so CompressedCurveNames is never empty.
+        if merged.is_empty() {
+            merged.push((
+                "CTRL_expressions_jawOpen".to_string(),
+                FacsCurve::Constant(0.0),
+            ));
         }
 
         Self::encode_named_curves(anim.sequence_length, anim.num_frames, &merged)
