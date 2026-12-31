@@ -254,14 +254,14 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     let w_vis = ch[15].clamp(0.0, 1.2);
 
     // 0: Aah (open vowel)
-    o[JAW_OPEN] = o[JAW_OPEN].max(aah * 0.44);
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, aah * 0.22);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, aah * 0.11);
+    o[JAW_OPEN] = o[JAW_OPEN].max(aah * 0.52);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, aah * 0.38);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, aah * 0.18);
 
     // 1: BigAah (wide open vowel)
-    o[JAW_OPEN] = o[JAW_OPEN].max(big_aah * 0.56);
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, big_aah * 0.28);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, big_aah * 0.15);
+    o[JAW_OPEN] = o[JAW_OPEN].max(big_aah * 0.62);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, big_aah * 0.48);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, big_aah * 0.24);
 
     // 2: BMP (bilabial closure: B, M, P)
     // Keep closure gentle without lower-lip roll-in to prevent lower-lip/upper-lip clipping
@@ -272,12 +272,12 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     // 3: ChJSh (post-alveolar: Ch, J, Sh)
     o[JAW_OPEN] = o[JAW_OPEN].max(chjsh * 0.20);
     add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, chjsh * 0.48);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, chjsh * 0.14);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, chjsh * 0.20);
 
     // 4: DST (alveolar: D, S, T)
     o[JAW_OPEN] = o[JAW_OPEN].max(dst * 0.16);
     add_lr(&mut o, STRETCH_L, STRETCH_R, dst * 0.30);
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, dst * 0.14);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, dst * 0.22);
     o[TONGUE_TIP_UP] += dst * 0.45;
 
     // 5: Eee (spread high front vowel)
@@ -287,9 +287,9 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     add_lr(&mut o, LIPS_PULL_DL, LIPS_PULL_DR, eee * 0.28);
 
     // 6: Eh (mid front vowel)
-    o[JAW_OPEN] = o[JAW_OPEN].max(eh * 0.32);
+    o[JAW_OPEN] = o[JAW_OPEN].max(eh * 0.38);
     add_lr(&mut o, CORNER_PULL_L, CORNER_PULL_R, eh * 0.25);
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, eh * 0.16);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, eh * 0.28);
 
     // 7: FV (labiodental: F, V)
     // Subtle lower-lip tuck only — high LowerLipBite/RollIn pushes the lower lip through
@@ -297,7 +297,7 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     o[JAW_OPEN] = o[JAW_OPEN].max(fv * 0.11);
     add_lr(&mut o, LOWER_BITE_L, LOWER_BITE_R, fv * 0.15);
     add_lr(&mut o, LOWER_ROLL_IN_L, LOWER_ROLL_IN_R, fv * 0.08);
-    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, fv * 0.12);
+    add_lr(&mut o, UPPER_RAISE_L, UPPER_RAISE_R, fv * 0.18);
 
     // 8: I (short I)
     o[JAW_OPEN] = o[JAW_OPEN].max(i_vis * 0.24);
@@ -306,7 +306,7 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
 
     // 9: K (velar: K, G)
     o[JAW_OPEN] = o[JAW_OPEN].max(k_vis * 0.28);
-    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, k_vis * 0.14);
+    add_lr(&mut o, LOWER_DEPRESS_L, LOWER_DEPRESS_R, k_vis * 0.22);
     o[TONGUE_UP] += k_vis * 0.50;
 
     // 10: N (alveolar nasal: N, L)
@@ -315,7 +315,7 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
     add_lr(&mut o, LIPS_PULL_DL, LIPS_PULL_DR, n_vis * 0.12);
 
     // 11: Oh (rounded mid-back vowel)
-    o[JAW_OPEN] = o[JAW_OPEN].max(oh * 0.38);
+    o[JAW_OPEN] = o[JAW_OPEN].max(oh * 0.44);
     add_quad(&mut o, FUNNEL_DL, FUNNEL_DR, FUNNEL_UL, FUNNEL_UR, oh * 0.52);
     add_quad(&mut o, PURSE_DL, PURSE_DR, PURSE_UL, PURSE_UR, oh * 0.28);
 
@@ -344,9 +344,8 @@ fn map_single_frame(ch: &[f32; 33]) -> [f32; NUM_FACS_CURVES] {
         o[JAW_OPEN] *= (1.0 - bmp * 0.70).max(0.0);
     }
 
-    // Cap jawOpen to avoid nutcracker gaping on wide-mouth rigs (e.g. Orcs)
-    // while keeping lively speech articulation across all races.
-    o[JAW_OPEN] = o[JAW_OPEN].min(0.48);
+    // Cap jawOpen to match vanilla speech opening while avoiding nutcracker gaping on wide-mouth rigs.
+    o[JAW_OPEN] = o[JAW_OPEN].min(0.58);
 
     // Subtle corner depress on wide jaw opening for natural speech shape
     if o[JAW_OPEN] > 0.28 {

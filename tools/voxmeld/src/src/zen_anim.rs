@@ -887,12 +887,24 @@ impl ZenAnimTemplate {
             .iter()
             .any(|(n, _)| n.starts_with("CTRL_expressions_brow"));
 
-        // Gentle whisper-vs-shout jaw amplitude calibration against vanilla's 95th percentile (~0.55 ref).
-        let jaw_scale = ctx
-            .jaw_open_p95
-            .filter(|&p95| p95 > 0.05)
-            .map(|p95| (p95 / 0.55).clamp(0.75, 1.25))
-            .unwrap_or(1.0);
+        // Match German jawOpen 95th percentile gently toward vanilla's 95th percentile
+        // so each line/race opens as naturally wide as the vanilla English performance.
+        let german_jaw_p95: Option<f32> = match &anim.curves[4] {
+            FacsCurve::Constant(v) => Some(v.max(0.0)),
+            FacsCurve::Linear { values, .. } if !values.is_empty() => {
+                let mut sorted = values.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let idx = ((sorted.len() - 1) * 95) / 100;
+                Some(sorted[idx].max(0.0))
+            }
+            _ => None,
+        };
+        let jaw_scale = match (ctx.jaw_open_p95, german_jaw_p95) {
+            (Some(vp95), Some(gp95)) if vp95 > 0.05 && gp95 > 0.05 => {
+                (vp95.clamp(0.25, 0.65) / gp95).clamp(0.85, 1.40)
+            }
+            _ => 1.0,
+        };
 
         let mut mood_map: HashMap<String, FacsCurve> =
             ctx.mouth_mood_curves.into_iter().collect();
@@ -910,15 +922,15 @@ impl ZenAnimTemplate {
             }
             let mut curve = anim.curves[i].clone();
 
-            // Apply gentle vanilla jaw energy scaling to jawOpen.
+            // Apply gentle vanilla jaw energy calibration to jawOpen.
             if name == "CTRL_expressions_jawOpen" && (jaw_scale - 1.0).abs() > 1e-3 {
                 curve = match curve {
-                    FacsCurve::Constant(v) => FacsCurve::Constant((v * jaw_scale).clamp(0.0, 0.85)),
+                    FacsCurve::Constant(v) => FacsCurve::Constant((v * jaw_scale).clamp(0.0, 0.68)),
                     FacsCurve::Linear { times, values } => FacsCurve::Linear {
                         times,
                         values: values
                             .into_iter()
-                            .map(|v| (v * jaw_scale).clamp(0.0, 0.85))
+                            .map(|v| (v * jaw_scale).clamp(0.0, 0.68))
                             .collect(),
                     },
                 };
