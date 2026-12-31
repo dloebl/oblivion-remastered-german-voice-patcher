@@ -195,7 +195,7 @@ fn eval_curve(curve: &FacsCurve, t: f32) -> f32 {
 fn decode_vanilla_curve(
     stream: &[u8],
     desc_off: usize,
-    en_len: f32,
+    _en_len: f32,
     target_len: f32,
     scale: f32,
 ) -> Option<FacsCurve> {
@@ -213,21 +213,32 @@ fn decode_vanilla_curve(
             }
             let n = nkeys as usize;
             let data_off = read_u32(stream, desc_off + 8) as usize;
-            let time_bytes = if kf == 0 { n * 2 } else { n * 4 };
             let val_stride = if cf == 2 { 4 } else { 12 };
-            let vals_off = data_off + time_bytes;
+            let (vals_off, u16_range) = if kf == 0 {
+                // UE 5.3 Quantized16BitKeyTimeAdapter:
+                // uint16[n], 4-byte align, RangeData[2] = { MinTime: f32, DeltaTime: f32 }, then values.
+                let range_off = (data_off + n * 2 + 3) & !3;
+                if range_off + 8 > stream.len() {
+                    return None;
+                }
+                let min_t = read_f32(stream, range_off);
+                let delta_t = read_f32(stream, range_off + 4);
+                (range_off + 8, Some((min_t, delta_t)))
+            } else {
+                (data_off + n * 4, None)
+            };
             if vals_off + n * val_stride > stream.len() {
                 return None;
             }
             let mut times = Vec::with_capacity(n);
             let mut values = Vec::with_capacity(n);
             for k in 0..n {
-                let t_raw = if kf == 0 {
+                let t_raw = if let Some((min_t, delta_t)) = u16_range {
                     let u = u16::from_le_bytes([
                         stream[data_off + k * 2],
                         stream[data_off + k * 2 + 1],
                     ]);
-                    (u as f32 / 65535.0) * en_len
+                    min_t + (u as f32 / 65535.0) * delta_t
                 } else {
                     read_f32(stream, data_off + k * 4)
                 };
@@ -803,10 +814,21 @@ impl ZenAnimTemplate {
         let num_curves = curves.len();
         let desc_table_size = num_curves * 12;
 
+        // Use RCKTCF_uint16 (0x00) when n >= 6 and delta_time > 0 (strictly smaller than f32:
+        // align4(n * 2) + 8 + n * 4 < n * 8 for all n >= 6). Matches UE 5.3 Quantized16BitKeyTimeAdapter.
+        let use_u16 = |times: &[f32]| -> bool {
+            times.len() >= 6 && (*times.last().unwrap() - times[0]) > 1e-6
+        };
+
         let mut key_data_bytes = 0usize;
         for c in &simplified {
             if let FacsCurve::Linear { times, .. } = c {
-                key_data_bytes += times.len() * 8;
+                if use_u16(times) {
+                    let aligned_times = (times.len() * 2 + 3) & !3;
+                    key_data_bytes += aligned_times + 8 + times.len() * 4;
+                } else {
+                    key_data_bytes += times.len() * 8;
+                }
             }
         }
 
@@ -825,24 +847,50 @@ impl ZenAnimTemplate {
                 }
                 FacsCurve::Linear { times, .. } => {
                     let n = times.len() as i32;
+                    let is_u16 = use_u16(times);
                     stream.push(0x02); // RCCF_Linear
-                    stream.push(0x01); // RCKTCF_float32
+                    stream.push(if is_u16 { 0x00 } else { 0x01 }); // RCKTCF_uint16 / RCKTCF_float32
                     stream.push(0x04); // RCCE_Constant
                     stream.push(0x04); // RCCE_Constant
                     stream.extend_from_slice(&n.to_le_bytes());
                     stream.extend_from_slice(&data_off.to_le_bytes());
-                    data_off += (times.len() as u32) * 8;
+                    if is_u16 {
+                        let aligned_times = (times.len() * 2 + 3) & !3;
+                        data_off += (aligned_times + 8 + times.len() * 4) as u32;
+                    } else {
+                        data_off += (times.len() * 8) as u32;
+                    }
                 }
             }
         }
 
         for c in &simplified {
             if let FacsCurve::Linear { times, values } = c {
-                for &t in times {
-                    stream.extend_from_slice(&t.to_le_bytes());
-                }
-                for &v in values {
-                    stream.extend_from_slice(&v.to_le_bytes());
+                if use_u16(times) {
+                    let min_t = times[0];
+                    let delta_t = *times.last().unwrap() - min_t;
+                    let inv_delta = 1.0 / delta_t;
+                    for &t in times {
+                        let norm = ((t - min_t) * inv_delta).clamp(0.0, 1.0);
+                        let q = (norm * 65535.0).round() as u16;
+                        stream.extend_from_slice(&q.to_le_bytes());
+                    }
+                    // Align RangeData to 4 bytes (2 zero pad bytes when times.len() is odd).
+                    if times.len() % 2 != 0 {
+                        stream.extend_from_slice(&0u16.to_le_bytes());
+                    }
+                    stream.extend_from_slice(&min_t.to_le_bytes());
+                    stream.extend_from_slice(&delta_t.to_le_bytes());
+                    for &v in values {
+                        stream.extend_from_slice(&v.to_le_bytes());
+                    }
+                } else {
+                    for &t in times {
+                        stream.extend_from_slice(&t.to_le_bytes());
+                    }
+                    for &v in values {
+                        stream.extend_from_slice(&v.to_le_bytes());
+                    }
                 }
             }
         }
@@ -1335,6 +1383,46 @@ mod tests {
                 }
             }
             _ => panic!("expected Linear curve"),
+        }
+    }
+
+    #[test]
+    fn test_rcktcf_uint16_roundtrip_even_and_odd_keys() {
+        // Test both odd (7 keys) and even (8 keys) curves to verify 4-byte alignment padding.
+        let c_odd = FacsCurve::Linear {
+            times: vec![0.1, 0.3, 0.6, 1.0, 1.4, 1.8, 2.2],
+            values: vec![0.0, 0.5, 0.1, 0.8, 0.2, 0.6, 0.0],
+        };
+        let c_even = FacsCurve::Linear {
+            times: vec![0.0, 0.2, 0.5, 0.9, 1.2, 1.5, 1.9, 2.2],
+            values: vec![0.1, 0.7, 0.2, 0.9, 0.3, 0.8, 0.2, 0.0],
+        };
+        let enc = ZenAnimTemplate::encode_named_curves(
+            2.2,
+            66,
+            &[
+                ("odd_curve".to_string(), c_odd.clone()),
+                ("even_curve".to_string(), c_even.clone()),
+            ],
+        );
+        // Both descriptors should use RCCF_Linear (2) + RCKTCF_uint16 (0)
+        assert_eq!(enc.stream_bytes[0], 0x02);
+        assert_eq!(enc.stream_bytes[1], 0x00);
+        assert_eq!(enc.stream_bytes[12], 0x02);
+        assert_eq!(enc.stream_bytes[13], 0x00);
+
+        let dec_odd = decode_vanilla_curve(&enc.stream_bytes, 0, 2.2, 2.2, 1.0).unwrap();
+        let dec_even = decode_vanilla_curve(&enc.stream_bytes, 12, 2.2, 2.2, 1.0).unwrap();
+
+        for (orig, dec) in [(c_odd, dec_odd), (c_even, dec_even)] {
+            let (FacsCurve::Linear { times: ot, values: ov }, FacsCurve::Linear { times: dt, values: dv }) = (orig, dec) else {
+                panic!("expected Linear");
+            };
+            assert_eq!(ot.len(), dt.len());
+            for i in 0..ot.len() {
+                assert!((ot[i] - dt[i]).abs() < 1e-4, "time mismatch: {} vs {}", ot[i], dt[i]);
+                assert!((ov[i] - dv[i]).abs() < 1e-6, "val mismatch: {} vs {}", ov[i], dv[i]);
+            }
         }
     }
 }
