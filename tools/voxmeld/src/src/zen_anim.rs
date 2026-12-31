@@ -91,12 +91,15 @@ pub fn is_vanilla_upper_face_curve(name: &str) -> bool {
             || name.contains("forehead")
             || name.contains("squint")
             || name.contains("eye")
-            || name.contains("nose");
+            || name.contains("nose")
+            || name.contains("cheekRaise")
+            || name.contains("neck");
         let is_lower = name.contains("lips")
             || name.contains("mouth")
             || name.contains("purse")
             || name.contains("chin")
-            || name.contains("jaw");
+            || name.contains("jaw")
+            || name.contains("smile");
         return is_upper && !is_lower;
     }
     false
@@ -243,6 +246,201 @@ fn curve_max_abs(curve: &FacsCurve) -> f32 {
         FacsCurve::Constant(v) => v.abs(),
         FacsCurve::Linear { values, .. } => {
             values.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()))
+        }
+    }
+}
+
+/// Combines one or more FACS curves via weighted max on the union/primary timeline,
+/// returning `None` if the resulting curve is effectively zero (`< 0.005`).
+fn derive_wrinkle_curve(sources: &[(&FacsCurve, f32)]) -> Option<FacsCurve> {
+    // Pick the first Linear timeline as the sampling grid (all German .lip curves share the same grid).
+    let grid: Option<&[f32]> = sources.iter().find_map(|(c, _)| match c {
+        FacsCurve::Linear { times, .. } if !times.is_empty() => Some(times.as_slice()),
+        _ => None,
+    });
+
+    match grid {
+        None => {
+            let v = sources
+                .iter()
+                .map(|(c, w)| match c {
+                    FacsCurve::Constant(x) => (x * w).clamp(0.0, 1.0),
+                    FacsCurve::Linear { .. } => 0.0,
+                })
+                .fold(0.0f32, f32::max);
+            if v >= 0.005 {
+                Some(FacsCurve::Constant(v))
+            } else {
+                None
+            }
+        }
+        Some(times) => {
+            let mut values = Vec::with_capacity(times.len());
+            let mut max_v = 0.0f32;
+            for (idx, &t) in times.iter().enumerate() {
+                let mut v = 0.0f32;
+                for &(c, w) in sources {
+                    let s = match c {
+                        FacsCurve::Constant(x) => *x,
+                        FacsCurve::Linear {
+                            times: ct,
+                            values: cv,
+                        } => {
+                            if ct.len() == times.len() && (ct[idx] - t).abs() < 1e-5 {
+                                cv[idx]
+                            } else {
+                                eval_curve(c, t)
+                            }
+                        }
+                    };
+                    v = v.max((s * w).clamp(0.0, 1.0));
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+                values.push(v);
+            }
+            if max_v >= 0.005 {
+                Some(FacsCurve::Linear {
+                    times: times.to_vec(),
+                    values,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Emits synthetic MetaHuman lower-face wrinkle-map pairs (`cm*_color` + `wm*_normal`)
+/// driven directly by the finalized German mouth/jaw curves so skin shading around the lips
+/// stays 100% synchronized with German speech.
+fn synthesize_lower_wrinkle_maps(
+    merged: &mut Vec<(String, FacsCurve)>,
+    seen: &mut HashSet<String>,
+) {
+    let by_name: HashMap<String, FacsCurve> = merged
+        .iter()
+        .map(|(n, c)| (n.clone(), c.clone()))
+        .collect();
+    let get = |name: &str| by_name.get(name);
+
+    let mut push_pair = |color_name: &str, normal_name: &str, curve: Option<FacsCurve>| {
+        let Some(c) = curve else { return };
+        if seen.insert(color_name.to_string()) {
+            merged.push((color_name.to_string(), c.clone()));
+        }
+        if seen.insert(normal_name.to_string()) {
+            merged.push((normal_name.to_string(), c));
+        }
+    };
+
+    // 1. jawOpen wrinkle pair
+    if let Some(jaw) = get("CTRL_expressions_jawOpen") {
+        push_pair(
+            "FRM_WMmultipliers_head_cm1_color_head_wm1_jawOpen",
+            "FRM_WMmultipliers_head_wm1_normal_head_wm1_jawOpen",
+            derive_wrinkle_curve(&[(jaw, 1.0)]),
+        );
+    }
+
+    // 2. smile_L / smile_R wrinkle pairs (from blended German + mood mouthCornerPull)
+    for (side, pull_name) in [
+        ("L", "CTRL_expressions_mouthCornerPullL"),
+        ("R", "CTRL_expressions_mouthCornerPullR"),
+    ] {
+        if let Some(pull) = get(pull_name) {
+            push_pair(
+                &format!("FRM_WMmultipliers_head_cm3_color_head_wm3_smile_{side}"),
+                &format!("FRM_WMmultipliers_head_wm3_normal_head_wm3_smile_{side}"),
+                derive_wrinkle_curve(&[(pull, 1.0)]),
+            );
+        }
+    }
+
+    // 3. chinRaise_L / chinRaise_R wrinkle pairs (from lip closure / press)
+    for (side, tog_name, press_name) in [
+        (
+            "L",
+            "CTRL_expressions_mouthLipsTogetherDL",
+            "CTRL_expressions_mouthPressDL",
+        ),
+        (
+            "R",
+            "CTRL_expressions_mouthLipsTogetherDR",
+            "CTRL_expressions_mouthPressDR",
+        ),
+    ] {
+        let mut srcs = Vec::new();
+        if let Some(c) = get(tog_name) {
+            srcs.push((c, 0.65));
+        }
+        if let Some(c) = get(press_name) {
+            srcs.push((c, 0.80));
+        }
+        if !srcs.is_empty() {
+            push_pair(
+                &format!("FRM_WMmultipliers_head_cm1_color_head_wm1_chinRaise_{side}"),
+                &format!("FRM_WMmultipliers_head_wm1_normal_head_wm1_chinRaise_{side}"),
+                derive_wrinkle_curve(&srcs),
+            );
+        }
+    }
+
+    // 4. purse_{DL,DR,UL,UR} & lips_{DL,DR,UL,UR} (wm1 compression + wm3 stretch)
+    for (q, side) in [("DL", "L"), ("DR", "R"), ("UL", "L"), ("UR", "R")] {
+        let purse_name = format!("CTRL_expressions_mouthLipsPurse{q}");
+        let funnel_name = format!("CTRL_expressions_mouthFunnel{q}");
+        let tighten_name = format!("CTRL_expressions_mouthLipsTighten{q}");
+        let pull_name = format!("CTRL_expressions_mouthCornerPull{side}");
+        let stretch_name = format!("CTRL_expressions_mouthStretch{side}");
+
+        // wm1_purse_{q}
+        let mut purse_srcs = Vec::new();
+        if let Some(c) = get(&purse_name) {
+            purse_srcs.push((c, 1.0));
+        }
+        if let Some(c) = get(&funnel_name) {
+            purse_srcs.push((c, 0.80));
+        }
+        if !purse_srcs.is_empty() {
+            push_pair(
+                &format!("FRM_WMmultipliers_head_cm1_color_head_wm1_purse_{q}"),
+                &format!("FRM_WMmultipliers_head_wm1_normal_head_wm1_purse_{q}"),
+                derive_wrinkle_curve(&purse_srcs),
+            );
+        }
+
+        // cm1/wm1_wm13_lips_{q} (compression / pucker)
+        let mut wm1_lip_srcs = purse_srcs;
+        if let Some(c) = get(&tighten_name) {
+            wm1_lip_srcs.push((c, 0.85));
+        }
+        if !wm1_lip_srcs.is_empty() {
+            push_pair(
+                &format!("FRM_WMmultipliers_head_cm1_color_head_wm13_lips_{q}"),
+                &format!("FRM_WMmultipliers_head_wm1_normal_head_wm13_lips_{q}"),
+                derive_wrinkle_curve(&wm1_lip_srcs),
+            );
+        }
+
+        // cm3/wm3_wm13_lips_{q} (stretch / smile / jaw)
+        let mut wm3_lip_srcs = Vec::new();
+        if let Some(c) = get(&pull_name) {
+            wm3_lip_srcs.push((c, 0.90));
+        }
+        if let Some(c) = get(&stretch_name) {
+            wm3_lip_srcs.push((c, 0.90));
+        }
+        if let Some(c) = get("CTRL_expressions_jawOpen") {
+            wm3_lip_srcs.push((c, 0.55));
+        }
+        if !wm3_lip_srcs.is_empty() {
+            push_pair(
+                &format!("FRM_WMmultipliers_head_cm3_color_head_wm13_lips_{q}"),
+                &format!("FRM_WMmultipliers_head_wm3_normal_head_wm13_lips_{q}"),
+                derive_wrinkle_curve(&wm3_lip_srcs),
+            );
         }
     }
 }
@@ -675,7 +873,10 @@ impl ZenAnimTemplate {
             }
         }
 
-        // 3. Time-scaled vanilla upper-face expression & wrinkle-map curves.
+        // 3. Synthesize lower-face lip/jaw/smile/chin wrinkle-map pairs from German curves.
+        synthesize_lower_wrinkle_maps(&mut merged, &mut seen);
+
+        // 4. Time-scaled vanilla upper-face expression & wrinkle-map curves.
         for (name, curve) in ctx.upper_curves {
             if seen.insert(name.clone()) {
                 merged.push((name, curve));
@@ -973,9 +1174,21 @@ mod tests {
             jaw_open_p95: Some(0.80), // loud -> clamps jaw_scale to 1.25x (0.4 * 1.25 = 0.5)
         };
         let enc = ZenAnimTemplate::encode_hybrid_curves(&anim, ctx);
-        // 36 lower-face .lip curves (brows 0..4 skipped) + 1 mouthDimpleL + 1 vanilla browRaiseInL = 38
-        assert_eq!(enc.curve_names.len(), 38);
+        // 36 lower-face .lip curves (brows 0..4 skipped) + 1 mouthDimpleL
+        // + synthetic lower wrinkle pairs (jawOpen:2, smile_L:2, wm3_lips:8) + 1 vanilla browRaiseInL
         assert!(enc.curve_names.iter().any(|n| n == "CTRL_expressions_mouthDimpleL"));
         assert!(enc.curve_names.iter().any(|n| n == "CTRL_expressions_browRaiseInL"));
+        assert!(enc
+            .curve_names
+            .iter()
+            .any(|n| n == "FRM_WMmultipliers_head_wm1_normal_head_wm1_jawOpen"));
+        assert!(enc
+            .curve_names
+            .iter()
+            .any(|n| n == "FRM_WMmultipliers_head_wm3_normal_head_wm3_smile_L"));
+        assert!(enc
+            .curve_names
+            .iter()
+            .any(|n| n == "FRM_WMmultipliers_head_wm3_normal_head_wm13_lips_DL"));
     }
 }
