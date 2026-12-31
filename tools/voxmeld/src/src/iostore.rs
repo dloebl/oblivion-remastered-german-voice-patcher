@@ -22,7 +22,7 @@ use crate::zlib::compress_zlib;
 pub const UTOC_MAGIC: &[u8; 16] = b"-==--==--==--==-";
 pub const UTOC_VERSION_UE53: u8 = 5;
 pub const UTOC_HEADER_SIZE: u32 = 144;
-pub const COMP_BLOCK_SIZE: u32 = 65536;
+pub const COMP_BLOCK_SIZE: u32 = 131072;
 pub const COMP_METHOD_NAME_LEN: u32 = 32;
 
 pub const CHUNK_TYPE_EXPORT_BUNDLE_DATA: u8 = 1;
