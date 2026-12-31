@@ -250,6 +250,92 @@ fn curve_max_abs(curve: &FacsCurve) -> f32 {
     }
 }
 
+/// Ramer-Douglas-Peucker simplification for a linear animation curve using exact
+/// vertical value error `|v_i - lerp(v_a, v_b, t_i)| <= eps`.
+/// Guarantees that at every original keyframe the simplified curve deviates by at most `eps`.
+fn simplify_linear_curve(times: &[f32], values: &[f32], eps: f32) -> FacsCurve {
+    let n = times.len();
+    if n == 0 {
+        return FacsCurve::Constant(0.0);
+    }
+    if n == 1 {
+        return FacsCurve::Constant(values[0]);
+    }
+    // Fast check: if the entire curve is flat within eps, collapse to Constant.
+    let mut min_v = values[0];
+    let mut max_v = values[0];
+    for &v in &values[1..] {
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    if (max_v - min_v) <= eps {
+        return FacsCurve::Constant(0.5 * (min_v + max_v));
+    }
+    if n == 2 {
+        return FacsCurve::Linear {
+            times: times.to_vec(),
+            values: values.to_vec(),
+        };
+    }
+
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+
+    let mut stack = Vec::with_capacity(32);
+    stack.push((0usize, n - 1));
+
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let ta = times[a];
+        let tb = times[b];
+        let dt = tb - ta;
+        let va = values[a];
+        let vb = values[b];
+        let dv = vb - va;
+
+        let mut max_err = 0.0f32;
+        let mut max_idx = a;
+        for i in (a + 1)..b {
+            let v_interp = if dt > 1e-6 {
+                va + dv * ((times[i] - ta) / dt)
+            } else {
+                va
+            };
+            let err = (values[i] - v_interp).abs();
+            if err > max_err {
+                max_err = err;
+                max_idx = i;
+            }
+        }
+
+        if max_err > eps {
+            keep[max_idx] = true;
+            stack.push((a, max_idx));
+            stack.push((max_idx, b));
+        }
+    }
+
+    let mut out_t = Vec::new();
+    let mut out_v = Vec::new();
+    for i in 0..n {
+        if keep[i] {
+            out_t.push(times[i]);
+            out_v.push(values[i]);
+        }
+    }
+    FacsCurve::Linear {
+        times: out_t,
+        values: out_v,
+    }
+}
+
 /// Combines one or more FACS curves via weighted max on the union/primary timeline,
 /// returning `None` if the resulting curve is effectively zero (`< 0.005`).
 fn derive_wrinkle_curve(sources: &[(&FacsCurve, f32)]) -> Option<FacsCurve> {
@@ -695,17 +781,30 @@ impl ZenAnimTemplate {
     }
 
     /// Encodes an arbitrary list of named curves into UE 5.3
-    /// `FAnimCurveCompressionCodec_CompressedRichCurve`.
+    /// `FAnimCurveCompressionCodec_CompressedRichCurve`, applying lossless-quality
+    /// Ramer-Douglas-Peucker keyframe simplification (`eps = 0.003`).
     pub fn encode_named_curves(
         sequence_length: f32,
         num_frames: usize,
         curves: &[(String, FacsCurve)],
     ) -> EncodedCurveStream {
+        const SIMPLIFY_EPS: f32 = 0.003;
+
+        let simplified: Vec<FacsCurve> = curves
+            .iter()
+            .map(|(_, c)| match c {
+                FacsCurve::Constant(v) => FacsCurve::Constant(*v),
+                FacsCurve::Linear { times, values } => {
+                    simplify_linear_curve(times, values, SIMPLIFY_EPS)
+                }
+            })
+            .collect();
+
         let num_curves = curves.len();
         let desc_table_size = num_curves * 12;
 
         let mut key_data_bytes = 0usize;
-        for (_, c) in curves {
+        for c in &simplified {
             if let FacsCurve::Linear { times, .. } = c {
                 key_data_bytes += times.len() * 8;
             }
@@ -714,7 +813,7 @@ impl ZenAnimTemplate {
         let mut stream = Vec::with_capacity(desc_table_size + key_data_bytes);
         let mut data_off = desc_table_size as u32;
 
-        for (_, c) in curves {
+        for c in &simplified {
             match c {
                 FacsCurve::Constant(v) => {
                     stream.push(0x01); // RCCF_Constant
@@ -737,7 +836,7 @@ impl ZenAnimTemplate {
             }
         }
 
-        for (_, c) in curves {
+        for c in &simplified {
             if let FacsCurve::Linear { times, values } = c {
                 for &t in times {
                     stream.extend_from_slice(&t.to_le_bytes());
@@ -1190,5 +1289,40 @@ mod tests {
             .curve_names
             .iter()
             .any(|n| n == "FRM_WMmultipliers_head_wm3_normal_head_wm13_lips_DL"));
+    }
+
+    #[test]
+    fn test_simplify_linear_curve_bounds_error_and_reduces_keys() {
+        // 100-frame smooth sine + flat tails
+        let times: Vec<f32> = (0..100).map(|i| i as f32 / 30.0).collect();
+        let values: Vec<f32> = (0..100)
+            .map(|i| {
+                if i < 20 || i >= 80 {
+                    0.0
+                } else {
+                    let x = (i - 20) as f32 / 60.0 * std::f32::consts::PI;
+                    0.6 * x.sin()
+                }
+            })
+            .collect();
+        let eps = 0.003;
+        let simp = simplify_linear_curve(&times, &values, eps);
+        match &simp {
+            FacsCurve::Linear {
+                times: st,
+                values: sv,
+            } => {
+                assert!(st.len() < 25, "expected strong reduction, got {}", st.len());
+                assert_eq!(st.len(), sv.len());
+                for (&t, &v) in times.iter().zip(values.iter()) {
+                    let approx = eval_curve(&simp, t);
+                    assert!(
+                        (approx - v).abs() <= eps + 1e-5,
+                        "error exceeded eps at t={t}: orig={v} approx={approx}"
+                    );
+                }
+            }
+            _ => panic!("expected Linear curve"),
+        }
     }
 }
