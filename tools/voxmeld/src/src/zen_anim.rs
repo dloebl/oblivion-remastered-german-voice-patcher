@@ -782,13 +782,13 @@ impl ZenAnimTemplate {
 
     /// Encodes an arbitrary list of named curves into UE 5.3
     /// `FAnimCurveCompressionCodec_CompressedRichCurve`, applying lossless-quality
-    /// Ramer-Douglas-Peucker keyframe simplification (`eps = 0.003`).
+    /// Ramer-Douglas-Peucker keyframe simplification (`eps = 0.005`).
     pub fn encode_named_curves(
         sequence_length: f32,
         num_frames: usize,
         curves: &[(String, FacsCurve)],
     ) -> EncodedCurveStream {
-        const SIMPLIFY_EPS: f32 = 0.003;
+        const SIMPLIFY_EPS: f32 = 0.005;
 
         let simplified: Vec<FacsCurve> = curves
             .iter()
