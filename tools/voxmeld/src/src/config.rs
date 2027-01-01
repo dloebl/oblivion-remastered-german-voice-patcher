@@ -30,6 +30,7 @@ pub struct Amounts {
     pub expected_amount_audios_with_dlc: usize,
     pub expected_amount_bnks: usize,
     pub expected_amount_bnks_with_dlc: usize,
+    pub default_opus_gain_db: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,12 @@ impl Config {
     /// Loads `config/settings.txt`, `config/version.txt`, and `custom/<language>/amounts.txt`
     /// relative to `repo_root`.
     pub fn load(repo_root: &Path) -> Result<Self, String> {
+        Self::load_for_language(repo_root, None)
+    }
+
+    /// Loads config relative to `repo_root`, optionally overriding `LANGUAGE` before
+    /// reading `custom/<language>/amounts.txt`.
+    pub fn load_for_language(repo_root: &Path, language_override: Option<&str>) -> Result<Self, String> {
         if repo_root.as_os_str().is_empty() {
             return Err("repo root must not be empty".to_string());
         }
@@ -107,10 +114,15 @@ impl Config {
             .trim()
             .to_string();
 
-        let language = settings
-            .get("LANGUAGE")
+        let language = language_override
             .filter(|s| !s.is_empty())
-            .cloned()
+            .map(|s| s.to_lowercase())
+            .or_else(|| {
+                settings
+                    .get("LANGUAGE")
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_lowercase())
+            })
             .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
 
         let opus_bitrate = settings
@@ -119,17 +131,18 @@ impl Config {
             .cloned()
             .unwrap_or_else(|| DEFAULT_OPUS_BITRATE.to_string());
 
-        let opus_gain_db = settings
-            .get("OPUS_GAIN_DB")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| DEFAULT_OPUS_GAIN_DB.to_string());
-
         let amounts_path = repo_root.join("custom").join(&language).join("amounts.txt");
         let raw_amounts = parse_kv_file(&amounts_path)
             .map_err(|e| format!("read amounts.txt: {e}"))?;
         let amounts = parse_amounts(&raw_amounts)
             .map_err(|e| format!("parse amounts.txt: {e}"))?;
+
+        let opus_gain_db = settings
+            .get("OPUS_GAIN_DB")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| amounts.default_opus_gain_db.clone())
+            .unwrap_or_else(|| DEFAULT_OPUS_GAIN_DB.to_string());
 
         Ok(Self {
             repo_root: repo_root.to_path_buf(),
@@ -159,8 +172,10 @@ impl Config {
 
     /// Loads config with CLI overrides, allowing execution even when `config/settings.txt`
     /// does not exist if `-obre` or `-orig` was supplied.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_with_overrides(
         repo_root: &Path,
+        language: &str,
         obre: &str,
         orig: &str,
         backup: &str,
@@ -168,20 +183,32 @@ impl Config {
         gain: &str,
         ignore_mismatch: bool,
     ) -> Result<Self, String> {
-        let mut cfg = match Self::load(repo_root) {
+        let lang_override = if language.is_empty() {
+            None
+        } else {
+            Some(language)
+        };
+        let mut cfg = match Self::load_for_language(repo_root, lang_override) {
             Ok(c) => c,
             Err(err) => {
                 if obre.is_empty() && orig.is_empty() {
                     return Err(err);
                 }
+                let effective_lang = lang_override
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
                 let version = fs::read_to_string(repo_root.join("config").join("version.txt"))
                     .map_err(|e| format!("read version.txt: {e}"))?
                     .trim()
                     .to_string();
                 let raw_amounts = parse_kv_file(
-                    &repo_root.join("custom").join(DEFAULT_LANGUAGE).join("amounts.txt"),
+                    &repo_root.join("custom").join(&effective_lang).join("amounts.txt"),
                 )
                 .map_err(|e| format!("read amounts.txt: {e}"))?;
+                let default_opus_gain_db = raw_amounts
+                    .get("DEFAULT_OPUS_GAIN_DB")
+                    .filter(|s| !s.is_empty())
+                    .cloned();
                 let amounts = Amounts {
                     expected_size_base: raw_amounts
                         .get("EXPECTED_SIZE_BASE")
@@ -207,10 +234,11 @@ impl Config {
                         .get("EXPECTED_AMOUNT_BNKS_WITH_DLC")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0),
+                    default_opus_gain_db: default_opus_gain_db.clone(),
                 };
                 Self {
                     repo_root: repo_root.to_path_buf(),
-                    language: DEFAULT_LANGUAGE.to_string(),
+                    language: effective_lang,
                     version,
                     dir_obre: PathBuf::new(),
                     dir_original: PathBuf::new(),
@@ -219,7 +247,8 @@ impl Config {
                     ignore_mismatch: false,
                     generate_lipsync: true,
                     opus_bitrate: DEFAULT_OPUS_BITRATE.to_string(),
-                    opus_gain_db: DEFAULT_OPUS_GAIN_DB.to_string(),
+                    opus_gain_db: default_opus_gain_db
+                        .unwrap_or_else(|| DEFAULT_OPUS_GAIN_DB.to_string()),
                     amounts,
                 }
             }
@@ -248,6 +277,13 @@ impl Config {
 
     pub fn custom_dir(&self) -> PathBuf {
         self.repo_root.join("custom")
+    }
+
+    pub fn voices_pak_name(&self) -> String {
+        format!(
+            "{}-voices-oblivion-remastered-voxmeld_{}_P.pak",
+            self.language, self.version
+        )
     }
 
     pub fn expected_audios(&self, has_optional_dlc: bool) -> usize {
@@ -380,6 +416,10 @@ fn parse_amounts(kv: &HashMap<String, String>) -> Result<Amounts, String> {
         expected_amount_audios_with_dlc: parse_usize_field(kv, "EXPECTED_AMOUNT_AUDIOS_WITH_DLC")?,
         expected_amount_bnks: parse_usize_field(kv, "EXPECTED_AMOUNT_BNKS")?,
         expected_amount_bnks_with_dlc: parse_usize_field(kv, "EXPECTED_AMOUNT_BNKS_WITH_DLC")?,
+        default_opus_gain_db: kv
+            .get("DEFAULT_OPUS_GAIN_DB")
+            .filter(|s| !s.is_empty())
+            .cloned(),
     })
 }
 
@@ -433,6 +473,14 @@ mod tests {
         assert_eq!(cfg.opus_gain_db, DEFAULT_OPUS_GAIN_DB);
         assert_eq!(cfg.amounts.expected_amount_audios, 48073);
         assert_eq!(cfg.amounts.expected_amount_audios_with_dlc, 48125);
+
+        let cfg_fr = Config::load_for_language(&repo_root, Some("french")).unwrap();
+        assert_eq!(cfg_fr.language, "french");
+        assert_eq!(cfg_fr.opus_gain_db, "-5.3");
+        assert_eq!(cfg_fr.amounts.expected_size_base, 643_336_645);
+        assert_eq!(cfg_fr.amounts.expected_amount_audios, 48778);
+        assert_eq!(cfg_fr.amounts.expected_amount_bnks, 133812);
+        assert!(cfg_fr.voices_pak_name().starts_with("french-voices-"));
     }
 
     #[test]

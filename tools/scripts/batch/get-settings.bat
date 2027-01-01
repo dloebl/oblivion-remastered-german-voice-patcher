@@ -35,6 +35,10 @@ if exist "%CONFIG_FILE%" (
         call :check_path "!DIRECTORY_BACKUP!" "" "backup directory" "eingabe_backup"
     )
 
+    if not defined LANGUAGE (
+        call :prompt_language
+    )
+
     if not defined REMOVE_TEMP_FILES (
         call :prompt_flag "Remove temporary files after successfully creating the mod" "REMOVE_TEMP_FILES"
     )
@@ -125,6 +129,40 @@ if exist "!selectedPath!\%REQUIRED_FILE%" (
 ) else (
     echo ERROR: Wrong folder selected, please try again.
     goto prompt_path_loop
+)
+
+exit /b
+
+:prompt_language
+echo Select original Oblivion voice language:
+echo   [1] German (default)
+echo   [2] French
+
+:prompt_language_loop
+set "langAnswer="
+set "selectedLang="
+set /p "langAnswer=Choose language [1/2, Enter for German]: "
+if defined langAnswer set "langAnswer=!langAnswer:"=!"
+
+if not defined langAnswer set "selectedLang=german"
+if "!langAnswer!"=="1" set "selectedLang=german"
+if /i "!langAnswer!"=="german" set "selectedLang=german"
+if /i "!langAnswer!"=="de" set "selectedLang=german"
+if "!langAnswer!"=="2" set "selectedLang=french"
+if /i "!langAnswer!"=="french" set "selectedLang=french"
+if /i "!langAnswer!"=="fr" set "selectedLang=french"
+
+if defined selectedLang (
+    if exist "%CONFIG_FILE%" (
+        findstr /v /r "^LANGUAGE=.*" "%CONFIG_FILE%" > "%CONFIG_FILE%.tmp"
+        move /y "%CONFIG_FILE%.tmp" "%CONFIG_FILE%" >nul
+    )
+    echo LANGUAGE=!selectedLang!>> "%CONFIG_FILE%"
+    set "selectedLang="
+    goto manager
+) else (
+    echo ERROR: Invalid selection, please enter 1 or 2.
+    goto prompt_language_loop
 )
 
 exit /b
