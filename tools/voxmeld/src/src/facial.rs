@@ -327,34 +327,42 @@ pub fn run_phase_lipsync(
                     };
 
                     let facs_anim = facs::map_lip_to_facs(&lip_data);
-                    let encoded = if let (Some(uf), Some(first_target)) =
-                        (ucas_file.as_mut(), job.targets.first())
-                    {
-                        match ucas_index
-                            .read_chunk(uf, first_target.chunk_off, first_target.chunk_len)
-                            .and_then(|raw| {
-                                ZenAnimTemplate::extract_vanilla_facial_context(
-                                    &raw,
-                                    facs_anim.sequence_length,
-                                )
-                            }) {
-                            Ok(ctx)
-                                if !ctx.upper_curves.is_empty()
-                                    || !ctx.mouth_mood_curves.is_empty()
-                                    || ctx.jaw_open_p95.is_some() =>
-                            {
-                                ZenAnimTemplate::encode_hybrid_curves(&facs_anim, ctx)
-                            }
-                            _ => ZenAnimTemplate::encode_curves(&facs_anim),
-                        }
-                    } else {
-                        ZenAnimTemplate::encode_curves(&facs_anim)
-                    };
+                    let mut fallback_encoded: Option<crate::zen_anim::EncodedCurveStream> = None;
 
                     let mut packages = Vec::with_capacity(job.targets.len());
                     let mut batch_buf = Vec::new();
                     for t in job.targets {
-                        let uasset = template.build_uasset(&t.package_path, &t.asset_name, &encoded);
+                        // Extract each target's own vanilla upper-face / mood context so unique
+                        // & altvoice NPCs (e.g. Savlian Matius, Martin) keep their bespoke
+                        // vanilla eye/brow/cheek performance instead of inheriting another
+                        // target's expressions from the same `.lip` group.
+                        let hybrid = ucas_file.as_mut().and_then(|uf| {
+                            let ctx = ucas_index
+                                .read_chunk(uf, t.chunk_off, t.chunk_len)
+                                .and_then(|raw| {
+                                    ZenAnimTemplate::extract_vanilla_facial_context(
+                                        &raw,
+                                        facs_anim.sequence_length,
+                                    )
+                                })
+                                .ok()?;
+                            if !ctx.upper_curves.is_empty()
+                                || !ctx.mouth_mood_curves.is_empty()
+                                || ctx.jaw_open_p95.is_some()
+                            {
+                                Some(ZenAnimTemplate::encode_hybrid_curves(&facs_anim, ctx))
+                            } else {
+                                None
+                            }
+                        });
+                        let encoded_ref = match &hybrid {
+                            Some(enc) => enc,
+                            None => fallback_encoded
+                                .get_or_insert_with(|| ZenAnimTemplate::encode_curves(&facs_anim)),
+                        };
+
+                        let uasset =
+                            template.build_uasset(&t.package_path, &t.asset_name, encoded_ref);
                         let local_offset = batch_buf.len() as u64;
                         let uncomp_len = uasset.len() as u64;
                         let chunk_hash = IoStoreWriter::chunk_hash_20(&uasset);
