@@ -310,6 +310,31 @@ mod tests {
     }
 
     #[test]
+    fn test_load_french_mappings() {
+        let custom_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("custom");
+        let eng = Engine::load(&custom_dir, "french").unwrap();
+        assert_eq!(eng.folder_map.get("haut elfe").map(String::as_str), Some("high_elf"));
+        assert_eq!(
+            eng.folder_map.get("vil séducteur").map(String::as_str),
+            Some("dark_seducer")
+        );
+        assert_eq!(
+            eng.race_alternatives.get("khajiit").map(String::as_str),
+            Some("argonian")
+        );
+        assert_eq!(
+            eng.race_alternatives.get("dark elf").map(String::as_str),
+            Some("high_elf")
+        );
+        assert_eq!(eng.race_alternatives.get("orc").map(String::as_str), Some("nord"));
+        assert!(eng.replacements.len() >= 1000);
+    }
+
+    #[test]
     fn test_virtual_rename_replace_and_match() {
         let eng = Engine {
             language: "german".to_string(),

@@ -24,6 +24,7 @@ use voxmeld::zlib::compress_zlib;
 
 struct CliArgs {
     repo_root: String,
+    language: String,
     phase: String,
     input_file: String,
     output_file: String,
@@ -49,6 +50,7 @@ impl Default for CliArgs {
             .unwrap_or(1);
         Self {
             repo_root: ".".to_string(),
+            language: String::new(),
             phase: "check".to_string(),
             input_file: String::new(),
             output_file: String::new(),
@@ -101,6 +103,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
         match name {
             "root" => cfg.repo_root = next_val("root")?,
+            "language" | "lang" => cfg.language = next_val("language")?,
             "phase" => cfg.phase = next_val("phase")?,
             "in" => cfg.input_file = next_val("in")?,
             "out" => cfg.output_file = next_val("out")?,
@@ -162,6 +165,7 @@ fn parse_args() -> Result<CliArgs, String> {
 fn print_usage() {
     println!("Usage: patcher [flags]");
     println!("  -root <path>         path to patcher repository root (default \".\")");
+    println!("  -language <lang>     override LANGUAGE (german, french; default \"german\")");
     println!("  -phase <phase>       check, bsa, wem, pak, lipsync, all, verify, diff-bsa (default \"check\")");
     println!("  -in <file>           input audio/video file (for -phase wem)");
     println!("  -out <path>          output file (for -phase wem) or Mod output directory");
@@ -191,6 +195,7 @@ fn main() {
 
     let cfg = match Config::load_with_overrides(
         Path::new(&cli.repo_root),
+        &cli.language,
         &cli.obre_dir,
         &cli.orig_dir,
         &cli.backup_dir,
@@ -222,7 +227,7 @@ fn main() {
     let start = Instant::now();
     match cli.phase.as_str() {
         "check" => {
-            println!("Oblivion Remastered German Voice Patcher ({})", cfg.version);
+            println!("Oblivion Remastered Voice Patcher ({})", cfg.version);
             println!("  Language:        {}", cfg.language);
             println!("  Opus bitrate:    {}", cfg.opus_bitrate);
             println!("  Opus gain (dB):  {}", cfg.opus_gain_db);
@@ -357,10 +362,7 @@ fn main() {
                     .join("Content")
                     .join("Paks")
                     .join("~mods")
-                    .join(format!(
-                        "german-voices-oblivion-remastered-voxmeld_{}_P.pak",
-                        cfg.version
-                    ))
+                    .join(cfg.voices_pak_name())
             } else {
                 PathBuf::from(&cli.pak_path)
             };
@@ -779,10 +781,7 @@ fn run_phase_pak(
         .join("Content")
         .join("Paks")
         .join("~mods")
-        .join(format!(
-            "german-voices-oblivion-remastered-voxmeld_{}_P.pak",
-            cfg.version
-        ));
+        .join(cfg.voices_pak_name());
     let mut pw = pak::Writer::create(&out_pak_path, "../../../OblivionRemastered")
         .map_err(|e| format!("create output pak: {e}"))?;
 

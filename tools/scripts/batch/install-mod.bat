@@ -49,7 +49,7 @@ if exist "%RESULT_FOLDER%\" (
     )
 
     :: Remove previous versions of the .pak / lipsync IoStore files
-    for %%f in ("!DIRECTORY_OBRE!\Paks\~mods\*german-voices-oblivion-remastered-voxmeld_*" "!DIRECTORY_OBRE!\Paks\~mods\*german-lipsync-oblivion-remastered-voxmeld_*" "!DIRECTORY_OBRE!\Paks\~mods\*german-facial-oblivion-remastered-voxmeld_*") do (
+    for %%f in ("!DIRECTORY_OBRE!\Paks\~mods\*-voices-oblivion-remastered-voxmeld_*" "!DIRECTORY_OBRE!\Paks\~mods\*-lipsync-oblivion-remastered-voxmeld_*" "!DIRECTORY_OBRE!\Paks\~mods\*-facial-oblivion-remastered-voxmeld_*") do (
         echo INFO: Removing old version of the mod...
         del "%%f"
     )

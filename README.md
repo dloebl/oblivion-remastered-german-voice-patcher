@@ -18,8 +18,9 @@ Optional, configurable in `config\settings.txt` or via CLI flags:
 
 | Setting | CLI Flag | Default | Meaning |
 | --- | --- | --- | --- |
+| `LANGUAGE` | `-language` | `german` | Voice language (`german` or `french`). French automatically uses `custom\french\` mappings and `-5.3` dB loudness correction |
 | `OPUS_BITRATE` | `-bitrate` | `64k` | Opus target bitrate (Superwideband 0–12 kHz, VBR + 4-byte silence frames + content-addressed `.pak` deduplication). Sources are 64 kbit/s mono MP3 with 99.6% energy below 12 kHz (`64k` VBR ≈ 1.5 GB, `72k` VBR ≈ 1.7 GB) |
-| `OPUS_GAIN_DB` | `-gain` | `-4.6` | Level correction. German Oblivion runs ~+4.75 dB louder than the Remaster while BNK volumes match English levels. Set to `0` to keep original loudness |
+| `OPUS_GAIN_DB` | `-gain` | `-4.6` (`-5.3` for French) | Level correction. Original Oblivion runs louder than the Remaster while BNK volumes match English levels. Set to `0` to keep original loudness |
 | `GENERATE_LIPSYNC` | `-no-lipsync` | `true` | Generates German lipsync animations (`.utoc`/`.ucas`/`.pak`) directly from the original `.lip` files. Set to `false` or pass `-no-lipsync` to skip |
 | — | `-workers` | CPU count | Number of parallel encoding workers |
 | — | `-encoder` | `native` | Built-in 100% Safe Rust audio pipeline (in-tree MP3/Bink/WAV decoders, polyphase resampler, RFC 6716 CELT Opus encoder — no FFmpeg or external DLLs required) |

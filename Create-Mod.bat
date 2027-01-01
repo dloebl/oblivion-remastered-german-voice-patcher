@@ -42,6 +42,8 @@ if exist "%CONFIG_FILE%" (
     exit /b 1
 )
 
+if not defined LANGUAGE set "LANGUAGE=german"
+
 set "RESULT_FOLDER=Mod\Content"
 set "VOICES_1=Oblivion - Voices1"
 set "VOICES_2=Oblivion - Voices2"
@@ -64,7 +66,7 @@ if errorlevel 1 (
 
 echo.
 echo STEP: Verifying generated .pak references...
-"%~dp0tools\voxmeld\patcher.exe" -root "%~dp0." -phase verify -pak "%~dp0Mod\Content\Paks\~mods\german-voices-oblivion-remastered-voxmeld_!VERSION!_P.pak"
+"%~dp0tools\voxmeld\patcher.exe" -root "%~dp0." -phase verify -pak "%~dp0Mod\Content\Paks\~mods\!LANGUAGE!-voices-oblivion-remastered-voxmeld_!VERSION!_P.pak"
 if errorlevel 1 (
     echo.
     echo ERROR: Verification failed. See output above.
