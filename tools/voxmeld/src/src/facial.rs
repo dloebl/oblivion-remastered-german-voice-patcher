@@ -353,7 +353,7 @@ pub fn run_phase_lipsync(
                         let raw_curves = ucas_file.as_mut().and_then(|uf| {
                             ucas_index
                                 .read_chunk(uf, *src_off, *src_len)
-                                .and_then(|raw| ZenAnimTemplate::extract_raw_curve_stream(&raw))
+                                .and_then(|raw| ZenAnimTemplate::recompress_vanilla_uasset(&raw))
                                 .ok()
                         });
                         let Some(raw_curves) = raw_curves else {
