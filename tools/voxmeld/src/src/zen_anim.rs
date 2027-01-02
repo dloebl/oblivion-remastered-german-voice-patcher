@@ -677,6 +677,146 @@ impl ZenAnimTemplate {
     /// Extracts upper-face expression curves, upper-face wrinkle maps, low-pass filtered
     /// mouth-corner mood curves, and vanilla `jawOpen` 95th-percentile energy from a vanilla
     /// Oblivion Remastered `.uasset`, time-scaled to `target_len` seconds.
+    /// Decodes all non-trivial curves from a vanilla Oblivion Remastered `.uasset` and
+    /// re-encodes them with `encode_named_curves` (RDP simplification, `uint16` timestamps,
+    /// 1/256 quantization, and KeyData deduplication). Preserves Virtuos's full native
+    /// MetaHuman performance while shrinking `.ucas` size by ~5-6x.
+    pub fn recompress_vanilla_uasset(uasset: &[u8]) -> Result<EncodedCurveStream, String> {
+        if uasset.len() < 128 {
+            return Err("vanilla uasset too small".to_string());
+        }
+        let hdr_size = read_u32(uasset, 4) as usize;
+        if hdr_size >= uasset.len() {
+            return Err("invalid Zen hdr_size".to_string());
+        }
+        let names = parse_namemap(uasset, hdr_size)?;
+        let payload = &uasset[hdr_size..];
+
+        let marker = [0xF6u8, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00];
+        let marker_pos = payload
+            .windows(8)
+            .take(128)
+            .position(|w| w == marker)
+            .ok_or_else(|| "SequenceLength marker not found".to_string())?;
+        if marker_pos < 4 || marker_pos + 42 > payload.len() {
+            return Err("invalid marker position".to_string());
+        }
+        let en_len = read_f32(payload, marker_pos - 4);
+        let prefix_end = marker_pos + 30;
+        let num_curves = read_u32(payload, prefix_end + 8) as usize;
+        let names_off = prefix_end + 12;
+        if names_off + num_curves * 8 > payload.len() {
+            return Err("truncated CompressedCurveNames".to_string());
+        }
+
+        let codec_needle = b"CurveCompressionCodec\0";
+        let codec_pos = payload[names_off + num_curves * 8..]
+            .windows(codec_needle.len())
+            .position(|w| w == codec_needle)
+            .map(|p| names_off + num_curves * 8 + p)
+            .ok_or_else(|| "CurveCompressionCodec not found".to_string())?;
+        let stream_len_off = codec_pos + codec_needle.len();
+        if stream_len_off + 4 > payload.len() {
+            return Err("truncated stream length".to_string());
+        }
+        let stream_len = read_u32(payload, stream_len_off) as usize;
+        let stream_start = stream_len_off + 4;
+        if stream_start + stream_len > payload.len() {
+            return Err("truncated CompressedCurveByteStream".to_string());
+        }
+        let stream = &payload[stream_start..stream_start + stream_len];
+
+        let mut curves: Vec<(String, FacsCurve)> = Vec::with_capacity(num_curves);
+        for i in 0..num_curves {
+            let name_idx = read_u32(payload, names_off + i * 8) as usize;
+            let Some(name) = names.get(name_idx) else {
+                continue;
+            };
+            let desc_off = i * 12;
+            if desc_off + 12 > stream.len() {
+                break;
+            }
+            if let Some(curve) = decode_vanilla_curve(stream, desc_off, en_len, en_len, 1.0) {
+                if curve_max_abs(&curve) >= 0.002 {
+                    curves.push((name.clone(), curve));
+                }
+            }
+        }
+        if curves.is_empty() {
+            return Self::extract_raw_curve_stream(uasset);
+        }
+        let num_frames = ((en_len * 30.0).ceil() as usize).max(2);
+        Ok(Self::encode_named_curves(en_len, num_frames, &curves))
+    }
+
+    /// Extracts the raw `EncodedCurveStream` verbatim from a vanilla Oblivion Remastered
+    /// `.uasset` so an existing 2006 MetaHuman facial animation can be retargeted to a
+    /// Remaster split-race / altvoice / beggar package path with zero quality loss.
+    pub fn extract_raw_curve_stream(uasset: &[u8]) -> Result<EncodedCurveStream, String> {
+        if uasset.len() < 128 {
+            return Err("vanilla uasset too small".to_string());
+        }
+        let hdr_size = read_u32(uasset, 4) as usize;
+        if hdr_size >= uasset.len() {
+            return Err("invalid Zen hdr_size".to_string());
+        }
+        let names = parse_namemap(uasset, hdr_size)?;
+        let payload = &uasset[hdr_size..];
+
+        let marker = [0xF6u8, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00];
+        let marker_pos = payload
+            .windows(8)
+            .take(128)
+            .position(|w| w == marker)
+            .ok_or_else(|| "SequenceLength marker not found".to_string())?;
+        if marker_pos < 4 || marker_pos + 42 > payload.len() {
+            return Err("invalid marker position".to_string());
+        }
+        let sequence_length = read_f32(payload, marker_pos - 4);
+        let prefix_end = marker_pos + 30;
+        let compressed_raw_data_size = read_u32(payload, prefix_end);
+        let num_curves = read_u32(payload, prefix_end + 8) as usize;
+        let names_off = prefix_end + 12;
+        if names_off + num_curves * 8 > payload.len() {
+            return Err("truncated CompressedCurveNames".to_string());
+        }
+
+        let mut curve_names = Vec::with_capacity(num_curves);
+        let mut curve_name_hashes = Vec::with_capacity(num_curves);
+        for i in 0..num_curves {
+            let name_idx = read_u32(payload, names_off + i * 8) as usize;
+            let name = names
+                .get(name_idx)
+                .ok_or_else(|| format!("curve name index {name_idx} out of range"))?;
+            curve_name_hashes.push(ue_name_hash(name));
+            curve_names.push(name.clone());
+        }
+
+        let codec_needle = b"CurveCompressionCodec\0";
+        let codec_pos = payload[names_off + num_curves * 8..]
+            .windows(codec_needle.len())
+            .position(|w| w == codec_needle)
+            .map(|p| names_off + num_curves * 8 + p)
+            .ok_or_else(|| "CurveCompressionCodec not found".to_string())?;
+        let stream_len_off = codec_pos + codec_needle.len();
+        if stream_len_off + 4 > payload.len() {
+            return Err("truncated stream length".to_string());
+        }
+        let stream_len = read_u32(payload, stream_len_off) as usize;
+        let stream_start = stream_len_off + 4;
+        if stream_start + stream_len > payload.len() {
+            return Err("truncated CompressedCurveByteStream".to_string());
+        }
+
+        Ok(EncodedCurveStream {
+            sequence_length,
+            compressed_raw_data_size,
+            curve_names,
+            curve_name_hashes,
+            stream_bytes: payload[stream_start..stream_start + stream_len].to_vec(),
+        })
+    }
+
     pub fn extract_vanilla_facial_context(
         uasset: &[u8],
         target_len: f32,

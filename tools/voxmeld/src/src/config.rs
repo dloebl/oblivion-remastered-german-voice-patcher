@@ -279,6 +279,12 @@ impl Config {
         self.repo_root.join("custom")
     }
 
+    /// Returns true when the language sources its 2006 voice `.mp3`/`.lip` files
+    /// directly from the Oblivion Remastered BSAs (no separate OG Oblivion install needed).
+    pub fn uses_remaster_as_source(&self) -> bool {
+        self.language == "english"
+    }
+
     pub fn voices_pak_name(&self) -> String {
         format!(
             "{}-voices-oblivion-remastered-voxmeld_{}_P.pak",
@@ -317,8 +323,59 @@ impl Config {
         ))
     }
 
-    /// Validates original Oblivion base BSAs and detects optional German DLCs.
+    /// Locates the Oblivion Remastered IoStore `.utoc`/`.ucas` pair (Steam or Xbox Gamepass).
+    pub fn find_obre_iostore(&self) -> Result<(PathBuf, PathBuf), String> {
+        let paks_dir = self.dir_obre.join("Paks");
+        for stem in ["OblivionRemastered-Windows", "OblivionRemastered-WinGDK"] {
+            let utoc = paks_dir.join(format!("{stem}.utoc"));
+            let ucas = paks_dir.join(format!("{stem}.ucas"));
+            if utoc.is_file() && ucas.is_file() {
+                return Ok((utoc, ucas));
+            }
+        }
+        Err(format!(
+            "vanilla IoStore (.utoc/.ucas) not found in {}",
+            paks_dir.display()
+        ))
+    }
+
+    /// Validates original Oblivion base BSAs and detects optional DLCs.
+    /// In self-sourced mode (`english`), reads directly from the Remaster BSAs
+    /// (preferring `dir_backup` when present) so no OG Oblivion install is required.
     pub fn resolve_original_bsas(&self) -> Result<OriginalBsaResult, String> {
+        if self.uses_remaster_as_source() {
+            let (remaster_paths, _using_backup) = self.resolve_remaster_bsas()?;
+            let mut res = OriginalBsaResult::default();
+            for p in remaster_paths {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if name.eq_ignore_ascii_case(BASE_BSA_NAMES[0]) {
+                    if let Ok(meta) = fs::metadata(&p) {
+                        // Guard against reading compact dummy BSAs from a prior DE/FR install.
+                        if meta.len() < 50_000_000 && !self.ignore_mismatch {
+                            return Err(format!(
+                                "Remaster {} appears to be a dummy BSA ({} bytes); restore original BSAs or set -backup to your unpatched BSA backup folder",
+                                p.display(),
+                                meta.len()
+                            ));
+                        }
+                    }
+                }
+                if BASE_BSA_NAMES
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(name))
+                {
+                    res.base.push(p);
+                } else {
+                    res.optional_dlc.push(p);
+                }
+            }
+            res.has_optional_dlc = !res.optional_dlc.is_empty();
+            return Ok(res);
+        }
+
         let mut res = OriginalBsaResult::default();
 
         let voices1 = self.dir_original.join(BASE_BSA_NAMES[0]);
@@ -466,7 +523,7 @@ mod tests {
         if !repo_root.join("config").join("settings.txt").exists() {
             return;
         }
-        let cfg = Config::load(&repo_root).unwrap();
+        let cfg = Config::load_for_language(&repo_root, Some("german")).unwrap();
         assert_eq!(cfg.language, "german");
         assert!(!cfg.version.is_empty());
         assert_eq!(cfg.opus_bitrate, DEFAULT_OPUS_BITRATE);
@@ -481,6 +538,12 @@ mod tests {
         assert_eq!(cfg_fr.amounts.expected_amount_audios, 48778);
         assert_eq!(cfg_fr.amounts.expected_amount_bnks, 133812);
         assert!(cfg_fr.voices_pak_name().starts_with("french-voices-"));
+        assert!(!cfg_fr.uses_remaster_as_source());
+
+        let cfg_en = Config::load_for_language(&repo_root, Some("english")).unwrap();
+        assert_eq!(cfg_en.language, "english");
+        assert!(cfg_en.uses_remaster_as_source());
+        assert!(cfg_en.voices_pak_name().starts_with("english-voices-"));
     }
 
     #[test]

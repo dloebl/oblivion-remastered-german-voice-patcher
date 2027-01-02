@@ -19,8 +19,14 @@ if exist "%CONFIG_FILE%" (
         )
     )
 
-    if not exist "!DIRECTORY_ORIGINAL!\Oblivion - Voices1.bsa" (
-        call :check_path "!DIRECTORY_ORIGINAL!" "Oblivion - Voices1.bsa" "Original Oblivion" "eingabe_original"
+    if not defined LANGUAGE (
+        call :prompt_language
+    )
+
+    if /i not "!LANGUAGE!"=="english" (
+        if not exist "!DIRECTORY_ORIGINAL!\Oblivion - Voices1.bsa" (
+            call :check_path "!DIRECTORY_ORIGINAL!" "Oblivion - Voices1.bsa" "Original Oblivion" "eingabe_original"
+        )
     )
 
     if not exist "!DIRECTORY_OBRE!\Dev\ObvData\Data\Oblivion - Voices1.bsa" (
@@ -33,10 +39,6 @@ if exist "%CONFIG_FILE%" (
         )
     ) else (
         call :check_path "!DIRECTORY_BACKUP!" "" "backup directory" "eingabe_backup"
-    )
-
-    if not defined LANGUAGE (
-        call :prompt_language
     )
 
     if not defined REMOVE_TEMP_FILES (
@@ -134,14 +136,15 @@ if exist "!selectedPath!\%REQUIRED_FILE%" (
 exit /b
 
 :prompt_language
-echo Select original Oblivion voice language:
-echo   [1] German (default)
-echo   [2] French
+echo Select voice language:
+echo   [1] German (default, requires original German Oblivion)
+echo   [2] French (requires original French Oblivion)
+echo   [3] English - Original 2006 Voices (no original Oblivion required)
 
 :prompt_language_loop
 set "langAnswer="
 set "selectedLang="
-set /p "langAnswer=Choose language [1/2, Enter for German]: "
+set /p "langAnswer=Choose language [1/2/3, Enter for German]: "
 if defined langAnswer set "langAnswer=!langAnswer:"=!"
 
 if not defined langAnswer set "selectedLang=german"
@@ -151,6 +154,10 @@ if /i "!langAnswer!"=="de" set "selectedLang=german"
 if "!langAnswer!"=="2" set "selectedLang=french"
 if /i "!langAnswer!"=="french" set "selectedLang=french"
 if /i "!langAnswer!"=="fr" set "selectedLang=french"
+if "!langAnswer!"=="3" set "selectedLang=english"
+if /i "!langAnswer!"=="english" set "selectedLang=english"
+if /i "!langAnswer!"=="en" set "selectedLang=english"
+if /i "!langAnswer!"=="classic" set "selectedLang=english"
 
 if defined selectedLang (
     if exist "%CONFIG_FILE%" (
@@ -161,7 +168,7 @@ if defined selectedLang (
     set "selectedLang="
     goto manager
 ) else (
-    echo ERROR: Invalid selection, please enter 1 or 2.
+    echo ERROR: Invalid selection, please enter 1, 2, or 3.
     goto prompt_language_loop
 )
 
