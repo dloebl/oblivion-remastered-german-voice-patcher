@@ -98,23 +98,85 @@ impl Engine {
         let mut index = HashMap::with_capacity(raw_archive_paths.len());
 
         // Step 1: virtual folder rename for all sound/voice/**/*.mp3 entries.
-        for raw in raw_archive_paths {
-            let norm = normalize_path(raw);
-            if !is_voice_mp3(&norm) {
-                continue;
+        // In self-sourced English mode, the Remaster BSAs contain both canonical 2006 race
+        // folders (e.g. `high_elf`, `argonian`, `imperial`, `nord`) and split Remaster copies
+        // (`dark_elf`, `wood_elf`, `khajiit`, `breton`, `orc`) plus `altvoice`/`beggar`
+        // subfolders. Index canonical 2006 races first and only fall back to split-race
+        // entries when no canonical entry exists (e.g. DLCVileLair breton/m).
+        if self.language == "english" {
+            let mut deferred_split: Vec<(String, String, String)> = Vec::new();
+            for raw in raw_archive_paths {
+                let norm = normalize_path(raw);
+                if !is_voice_mp3(&norm) {
+                    continue;
+                }
+                let renamed = self.apply_folder_rename(&norm);
+                let parts: Vec<&str> = renamed.split('/').collect();
+                if parts.len() != 6 {
+                    // Skip 7-segment altvoice/beggar subfolders (fanned out via expand_targets).
+                    continue;
+                }
+                let race = parts[3];
+                let canonical = self
+                    .race_alternatives
+                    .get(&race.replace('_', " "))
+                    .map(String::as_str);
+                if let Some(canon) = canonical {
+                    if canon != race {
+                        let canon_path = format!(
+                            "sound/voice/{}/{}/{}/{}",
+                            parts[2], canon, parts[4], parts[5]
+                        );
+                        deferred_split.push((renamed, canon_path, raw.clone()));
+                        continue;
+                    }
+                }
+                let conv = convert_name_from_renamed_path(&renamed).unwrap_or_default();
+                index.insert(
+                    renamed.clone(),
+                    OriginalEntry {
+                        renamed_path: renamed,
+                        archive_path: raw.clone(),
+                        custom_path: String::new(),
+                        is_custom: false,
+                        convert_name: conv,
+                    },
+                );
             }
-            let renamed = self.apply_folder_rename(&norm);
-            let conv = convert_name_from_renamed_path(&renamed).unwrap_or_default();
-            index.insert(
-                renamed.clone(),
-                OriginalEntry {
-                    renamed_path: renamed,
-                    archive_path: raw.clone(),
-                    custom_path: String::new(),
-                    is_custom: false,
-                    convert_name: conv,
-                },
-            );
+            for (renamed, canon_path, raw) in deferred_split {
+                if !index.contains_key(&canon_path) {
+                    let conv = convert_name_from_renamed_path(&renamed).unwrap_or_default();
+                    index.insert(
+                        renamed.clone(),
+                        OriginalEntry {
+                            renamed_path: renamed,
+                            archive_path: raw,
+                            custom_path: String::new(),
+                            is_custom: false,
+                            convert_name: conv,
+                        },
+                    );
+                }
+            }
+        } else {
+            for raw in raw_archive_paths {
+                let norm = normalize_path(raw);
+                if !is_voice_mp3(&norm) {
+                    continue;
+                }
+                let renamed = self.apply_folder_rename(&norm);
+                let conv = convert_name_from_renamed_path(&renamed).unwrap_or_default();
+                index.insert(
+                    renamed.clone(),
+                    OriginalEntry {
+                        renamed_path: renamed,
+                        archive_path: raw.clone(),
+                        custom_path: String::new(),
+                        is_custom: false,
+                        convert_name: conv,
+                    },
+                );
+            }
         }
 
         // Step 2: apply replacements.txt (and replacements-optional.txt if DLC present).
@@ -332,6 +394,32 @@ mod tests {
         );
         assert_eq!(eng.race_alternatives.get("orc").map(String::as_str), Some("nord"));
         assert!(eng.replacements.len() >= 1000);
+    }
+
+    #[test]
+    fn test_load_english_mappings_and_dedup() {
+        let custom_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("custom");
+        let eng = Engine::load(&custom_dir, "english").unwrap();
+        assert_eq!(eng.folder_map.get("high elf").map(String::as_str), Some("high_elf"));
+        assert_eq!(eng.race_alternatives.get("khajiit").map(String::as_str), Some("argonian"));
+
+        let raw_remaster = vec![
+            r"Sound\Voice\Oblivion.esm\High Elf\M\hello_0001_1.mp3".to_string(),
+            r"Sound\Voice\Oblivion.esm\Dark Elf\M\hello_0001_1.mp3".to_string(),
+            r"Sound\Voice\Oblivion.esm\Dark Elf\M\altvoice\hello_0001_1.mp3".to_string(),
+            r"Sound\Voice\DLCVileLair.esp\Breton\M\vile_0001_1.mp3".to_string(),
+        ];
+        let idx = eng.build_original_index::<fn(&str) -> bool>(&raw_remaster, true, None);
+        // Canonical high_elf is kept; duplicate dark_elf and altvoice subfolder are skipped.
+        assert!(idx.contains_key("sound/voice/oblivion.esm/high_elf/m/hello_0001_1.mp3"));
+        assert!(!idx.contains_key("sound/voice/oblivion.esm/dark_elf/m/hello_0001_1.mp3"));
+        assert!(!idx.contains_key("sound/voice/oblivion.esm/dark_elf/m/altvoice/hello_0001_1.mp3"));
+        // Split-race entry without a canonical counterpart (DLCVileLair breton/m) is preserved.
+        assert!(idx.contains_key("sound/voice/dlcvilelair.esp/breton/m/vile_0001_1.mp3"));
     }
 
     #[test]

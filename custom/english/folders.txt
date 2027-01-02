@@ -1,0 +1,7 @@
+::Structure:
+::localizedFolderName = englishFolderName
+dark elf			    =	dark_elf
+dark seducer		    =	dark_seducer
+golden saint		    =	golden_saint
+high elf			    =	high_elf
+wood elf			    =	wood_elf

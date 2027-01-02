@@ -27,6 +27,7 @@ use crate::zen_anim::ZenAnimTemplate;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum SourceKey {
+    Vanilla2006Anim(u64, u64),
     Lip(String),
     AudioArchive(String),
     CustomFile(String),
@@ -98,6 +99,25 @@ fn match_facial_entry<'a>(
     by_stem.get(&clean_stem).copied()
 }
 
+/// Returns true when a vanilla facial animation entry belongs to a Remaster-added
+/// voice variant (altvoice/beggar) or split race (Khajiit, Dark Elf, Wood Elf, Breton, Orc)
+/// rather than an untouched 2006 original voice slot.
+fn is_remaster_new_voice_target(entry: &VanillaFacialEntry) -> bool {
+    let lower = entry.rel_path.to_ascii_lowercase();
+    if lower.contains("/altvoice/") || lower.contains("/beggar/") {
+        return true;
+    }
+    let parts: Vec<&str> = entry.rel_path.split('/').collect();
+    if (parts.len() == 4 || parts.len() == 5) && parts[0].eq_ignore_ascii_case("generic") {
+        let race_norm = normalize_facial_race(parts[1]);
+        return matches!(
+            race_norm.as_str(),
+            "khajiit" | "dark elf" | "wood elf" | "breton" | "orc"
+        );
+    }
+    false
+}
+
 pub fn run_phase_lipsync(
     cfg: &Config,
     eng: &mapping::Engine,
@@ -109,15 +129,7 @@ pub fn run_phase_lipsync(
     let t0 = Instant::now();
     let workers = workers.max(1);
 
-    let utoc_path = cfg.dir_obre.join("Paks").join("OblivionRemastered-Windows.utoc");
-    let ucas_path = cfg.dir_obre.join("Paks").join("OblivionRemastered-Windows.ucas");
-    if !utoc_path.is_file() || !ucas_path.is_file() {
-        return Err(format!(
-            "vanilla IoStore not found at {} / {}",
-            utoc_path.display(),
-            ucas_path.display()
-        ));
-    }
+    let (utoc_path, ucas_path) = cfg.find_obre_iostore()?;
 
     board.update(row, "Reading vanilla animation manifest...");
     let manifest = iostore::read_vanilla_facial_manifest(&utoc_path, &ucas_path)?;
@@ -183,12 +195,73 @@ pub fn run_phase_lipsync(
         by_stem.entry(stem).or_insert(entry);
     }
 
-    // Group matched vanilla facial entries by unique source (.lip or audio fallback).
+    // Group matched vanilla facial entries by unique source (native 2006 anim, .lip, or audio fallback).
     let mut groups: HashMap<SourceKey, Vec<VanillaFacialEntry>> = HashMap::new();
+    let mut matched_native = 0usize;
     let mut matched_lip = 0usize;
     let mut matched_audio_fallback = 0usize;
 
+    let self_sourced = cfg.uses_remaster_as_source();
+
+    // In self-sourced English mode, index all untouched 2006 base Generic facial animations
+    // from vanilla OblivionRemastered-Windows.ucas so we can reuse Virtuos's native MetaHuman
+    // curves verbatim whenever a canonical 2006 animation already exists.
+    let vanilla_base_anims: HashMap<(String, String, String), (u64, u64)> = if self_sourced {
+        let mut map = HashMap::new();
+        for e in &manifest.entries {
+            if is_remaster_new_voice_target(e) {
+                continue;
+            }
+            let parts: Vec<&str> = e.rel_path.split('/').collect();
+            if parts.len() == 4 && parts[0].eq_ignore_ascii_case("generic") {
+                let race_norm = normalize_facial_race(parts[1]).replace(' ', "_");
+                let gender = parts[2].to_ascii_lowercase();
+                let raw_stem = e.asset_name.to_ascii_lowercase();
+                let stem = raw_stem.strip_prefix("a_").unwrap_or(&raw_stem).to_string();
+                map.entry((race_norm, gender, stem))
+                    .or_insert((e.chunk_off, e.chunk_len));
+            }
+        }
+        map
+    } else {
+        HashMap::new()
+    };
+
     for v in manifest.entries {
+        if self_sourced && !is_remaster_new_voice_target(&v) {
+            continue;
+        }
+        if self_sourced {
+            let parts: Vec<&str> = v.rel_path.split('/').collect();
+            if (parts.len() == 4 || parts.len() == 5) && parts[0].eq_ignore_ascii_case("generic") {
+                let race_norm = normalize_facial_race(parts[1]);
+                let orig_race = eng
+                    .race_alternatives
+                    .get(&race_norm)
+                    .cloned()
+                    .unwrap_or_else(|| race_norm.replace(' ', "_"));
+                let gender = parts[2].to_ascii_lowercase();
+                let raw_stem = v.asset_name.to_ascii_lowercase();
+                let stem = raw_stem.strip_prefix("a_").unwrap_or(&raw_stem);
+                let clean_stem = if let Some((_, rest)) = stem.split_once("_beggar_") {
+                    rest.to_string()
+                } else if let Some((_, rest)) = stem.split_once("_altvoice_") {
+                    rest.to_string()
+                } else {
+                    stem.to_string()
+                };
+                if let Some(&(src_off, src_len)) =
+                    vanilla_base_anims.get(&(orig_race, gender, clean_stem))
+                {
+                    matched_native += 1;
+                    groups
+                        .entry(SourceKey::Vanilla2006Anim(src_off, src_len))
+                        .or_default()
+                        .push(v);
+                    continue;
+                }
+            }
+        }
         let Some(orig) = match_facial_entry(
             &v,
             eng,
@@ -220,7 +293,7 @@ pub fn run_phase_lipsync(
         groups.entry(key).or_default().push(v);
     }
 
-    let total_targets = matched_lip + matched_audio_fallback;
+    let total_targets = matched_native + matched_lip + matched_audio_fallback;
     let jobs: Vec<FacialJob> = groups
         .into_iter()
         .map(|(source, targets)| FacialJob { source, targets })
@@ -229,7 +302,7 @@ pub fn run_phase_lipsync(
     board.update(
         row,
         format!(
-            "Matched {total_targets} targets ({matched_lip} .lip, {matched_audio_fallback} fallback) | {workers} workers..."
+            "Matched {total_targets} targets ({matched_native} native, {matched_lip} .lip, {matched_audio_fallback} fallback) | {workers} workers..."
         ),
     );
 
@@ -276,7 +349,51 @@ pub fn run_phase_lipsync(
                     };
                     let Some(job) = job else { break };
 
+                    if let SourceKey::Vanilla2006Anim(src_off, src_len) = &job.source {
+                        let raw_curves = ucas_file.as_mut().and_then(|uf| {
+                            ucas_index
+                                .read_chunk(uf, *src_off, *src_len)
+                                .and_then(|raw| ZenAnimTemplate::extract_raw_curve_stream(&raw))
+                                .ok()
+                        });
+                        let Some(raw_curves) = raw_curves else {
+                            parse_errs.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let mut packages = Vec::with_capacity(job.targets.len());
+                        let mut batch_buf = Vec::new();
+                        for t in job.targets {
+                            let uasset =
+                                template.build_uasset(&t.package_path, &t.asset_name, &raw_curves);
+                            let local_offset = batch_buf.len() as u64;
+                            let uncomp_len = uasset.len() as u64;
+                            let chunk_hash = IoStoreWriter::chunk_hash_20(&uasset);
+                            batch_buf.extend_from_slice(&uasset);
+                            packages.push(PackedPackageMeta {
+                                rel_path: t.rel_path,
+                                package_id: t.package_id,
+                                local_offset,
+                                uncomp_len,
+                                chunk_hash,
+                            });
+                        }
+                        let total_uncomp_len = batch_buf.len() as u64;
+                        let blocks = IoStoreWriter::compress_chunk_blocks(&batch_buf, true);
+                        if tx
+                            .send(Ok(CompressedBatch {
+                                packages,
+                                total_uncomp_len,
+                                blocks,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
                     let lip_data = match &job.source {
+                        SourceKey::Vanilla2006Anim(_, _) => unreachable!(),
                         SourceKey::Lip(path) => match orig_set.read_file(path) {
                             Ok(Some(raw)) => match lip::parse_lip(&raw) {
                                 Ok(d) => d,

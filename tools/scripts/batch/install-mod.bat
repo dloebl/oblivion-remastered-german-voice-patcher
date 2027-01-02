@@ -3,37 +3,42 @@ goto should_install
 :install
 
 if exist "%RESULT_FOLDER%\" (
-    echo INFO: Instaling Mod...
+    echo INFO: Installing Mod...
 
-    if not exist "!DIRECTORY_BACKUP!\%VOICES_1%.bsa" (
-        echo INFO: Creating backup for original .bsa files...
+    set "HAS_BSA_PAYLOAD=false"
+    if exist "%RESULT_FOLDER%\Dev\ObvData\Data\" set "HAS_BSA_PAYLOAD=true"
 
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" "!DIRECTORY_BACKUP!\%VOICES_1%.bsa" >nul
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_2%.bsa" "!DIRECTORY_BACKUP!\%VOICES_2%.bsa" >nul
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%SHIVERING_ISLES%.bsa" "!DIRECTORY_BACKUP!\%SHIVERING_ISLES%.bsa" >nul
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%KNIGHTS%.bsa" "!DIRECTORY_BACKUP!\%KNIGHTS%.bsa" >nul
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_1%.bsa" "!DIRECTORY_BACKUP!\%DLC_1%.bsa" >nul
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_2%.bsa" "!DIRECTORY_BACKUP!\%DLC_2%.bsa" >nul
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_3%.bsa" "!DIRECTORY_BACKUP!\%DLC_3%.bsa" >nul
-        move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_4%.bsa" "!DIRECTORY_BACKUP!\%DLC_4%.bsa" >nul
+    if "!HAS_BSA_PAYLOAD!"=="true" (
+        if not exist "!DIRECTORY_BACKUP!\%VOICES_1%.bsa" (
+            echo INFO: Creating backup for original .bsa files...
 
-        echo Success. Backup has been saved in !DIRECTORY_BACKUP!
-    ) else (
-        if exist "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" (
-            echo INFO: Deleting current .bsa files...
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" "!DIRECTORY_BACKUP!\%VOICES_1%.bsa" >nul
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_2%.bsa" "!DIRECTORY_BACKUP!\%VOICES_2%.bsa" >nul
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%SHIVERING_ISLES%.bsa" "!DIRECTORY_BACKUP!\%SHIVERING_ISLES%.bsa" >nul
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%KNIGHTS%.bsa" "!DIRECTORY_BACKUP!\%KNIGHTS%.bsa" >nul
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_1%.bsa" "!DIRECTORY_BACKUP!\%DLC_1%.bsa" >nul
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_2%.bsa" "!DIRECTORY_BACKUP!\%DLC_2%.bsa" >nul
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_3%.bsa" "!DIRECTORY_BACKUP!\%DLC_3%.bsa" >nul
+            move "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_4%.bsa" "!DIRECTORY_BACKUP!\%DLC_4%.bsa" >nul
 
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" >nul
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_2%.bsa" >nul
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%SHIVERING_ISLES%.bsa" >nul
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%KNIGHTS%.bsa" >nul
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_1%.bsa" >nul
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_2%.bsa" >nul
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_3%.bsa" >nul
-            del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_4%.bsa" >nul
+            echo Success. Backup has been saved in !DIRECTORY_BACKUP!
         ) else (
-            echo ERROR: Could not find .bsa files
-            pause
-            exit
+            if exist "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" (
+                echo INFO: Deleting current .bsa files...
+
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" >nul
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_2%.bsa" >nul
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%SHIVERING_ISLES%.bsa" >nul
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%KNIGHTS%.bsa" >nul
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_1%.bsa" >nul
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_2%.bsa" >nul
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_3%.bsa" >nul
+                del "!DIRECTORY_OBRE!\Dev\ObvData\Data\%DLC_4%.bsa" >nul
+            ) else (
+                echo ERROR: Could not find .bsa files
+                pause
+                exit
+            )
         )
     )
 
@@ -57,12 +62,22 @@ if exist "%RESULT_FOLDER%\" (
     :: Move files to game directory
     robocopy "%RESULT_FOLDER%" "!DIRECTORY_OBRE!" * /MOVE /E /NFL /NDL /NJH /NJS /NP
 
-    if exist "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" (
-        echo Successfully installed mod!
+    if "!HAS_BSA_PAYLOAD!"=="true" (
+        if exist "!DIRECTORY_OBRE!\Dev\ObvData\Data\%VOICES_1%.bsa" (
+            echo Successfully installed mod!
+        ) else (
+            echo ERROR: Installation failed!
+            pause
+            exit
+        )
     ) else (
-        echo ERROR: Installation failed!
-        pause
-        exit
+        if exist "!DIRECTORY_OBRE!\Paks\~mods\!LANGUAGE!-voices-oblivion-remastered-voxmeld_!VERSION!_P.pak" (
+            echo Successfully installed mod!
+        ) else (
+            echo ERROR: Installation failed!
+            pause
+            exit
+        )
     )
 ) else (
     echo ERROR: Could not find mod files

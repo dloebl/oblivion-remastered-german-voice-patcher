@@ -165,7 +165,7 @@ fn parse_args() -> Result<CliArgs, String> {
 fn print_usage() {
     println!("Usage: patcher [flags]");
     println!("  -root <path>         path to patcher repository root (default \".\")");
-    println!("  -language <lang>     override LANGUAGE (german, french; default \"german\")");
+    println!("  -language <lang>     override LANGUAGE (german, french, english; default \"german\")");
     println!("  -phase <phase>       check, bsa, wem, pak, lipsync, all, verify, diff-bsa (default \"check\")");
     println!("  -in <file>           input audio/video file (for -phase wem)");
     println!("  -out <path>          output file (for -phase wem) or Mod output directory");
@@ -366,7 +366,7 @@ fn main() {
             } else {
                 PathBuf::from(&cli.pak_path)
             };
-            if let Err(e) = run_phase_verify(&target_pak) {
+            if let Err(e) = run_phase_verify(&target_pak, &cfg) {
                 eprintln!("ERROR: {e}");
                 process::exit(1);
             }
@@ -604,6 +604,7 @@ struct EncodeJob {
     is_custom: bool,
     custom_path: String,
     archive_path: String,
+    base_pak_key: Option<String>,
     targets: Vec<ResolvedBnk>,
 }
 
@@ -671,41 +672,45 @@ fn run_phase_pak(
         None
     };
 
+    let self_sourced = cfg.uses_remaster_as_source();
     let mut jobs: Vec<EncodeJob> = Vec::new();
 
-    // 1. Intro & Outro videos (BIK)
-    for (rel_vid, name) in [
-        ("OblivionIntro.bik", "scripted_intro_play.bik"),
-        ("OblivionOutro.bik", "scripted_outro_play.bik"),
-    ] {
-        let src = cfg.dir_original.join("Video").join(rel_vid);
-        if !src.is_file() {
-            continue;
-        }
-        let mut rts = Vec::new();
-        for c in bnk::expand_targets(name) {
-            if let Some(pk) = resolve_bnk(&c.primary_path) {
-                rts.push(ResolvedBnk {
-                    out_path: c.primary_path,
-                    pak_key: pk,
-                    is_video: true,
+    // 1. Intro & Outro videos (BIK) — skipped in English mode (already original 2006 English).
+    if !self_sourced {
+        for (rel_vid, name) in [
+            ("OblivionIntro.bik", "scripted_intro_play.bik"),
+            ("OblivionOutro.bik", "scripted_outro_play.bik"),
+        ] {
+            let src = cfg.dir_original.join("Video").join(rel_vid);
+            if !src.is_file() {
+                continue;
+            }
+            let mut rts = Vec::new();
+            for c in bnk::expand_targets(name) {
+                if let Some(pk) = resolve_bnk(&c.primary_path) {
+                    rts.push(ResolvedBnk {
+                        out_path: c.primary_path,
+                        pak_key: pk,
+                        is_video: true,
+                    });
+                }
+            }
+            if !rts.is_empty() {
+                jobs.push(EncodeJob {
+                    audio_name: name.to_string(),
+                    is_file: true,
+                    file_path: src,
+                    is_custom: false,
+                    custom_path: String::new(),
+                    archive_path: String::new(),
+                    base_pak_key: None,
+                    targets: rts,
                 });
             }
         }
-        if !rts.is_empty() {
-            jobs.push(EncodeJob {
-                audio_name: name.to_string(),
-                is_file: true,
-                file_path: src,
-                is_custom: false,
-                custom_path: String::new(),
-                archive_path: String::new(),
-                targets: rts,
-            });
-        }
     }
 
-    // 2. German voice MP3s from original BSAs / custom overrides (sorted for determinism)
+    // 2. Voice MP3s from original BSAs / custom overrides (sorted for determinism)
     let mut sorted_entries: Vec<&mapping::OriginalEntry> = orig_index.values().collect();
     sorted_entries.sort_by(|a, b| a.renamed_path.cmp(&b.renamed_path));
 
@@ -713,24 +718,32 @@ fn run_phase_pak(
         if entry.convert_name.is_empty() {
             continue;
         }
+        let candidates = bnk::expand_targets(&entry.convert_name);
+        let mut base_pak_key = None;
         let mut rts = Vec::new();
-        for c in bnk::expand_targets(&entry.convert_name) {
-            if let Some(pk) = resolve_bnk(&c.primary_path) {
+        for (idx, c) in candidates.into_iter().enumerate() {
+            let resolved = resolve_bnk(&c.primary_path)
+                .map(|pk| (c.primary_path, pk))
+                .or_else(|| {
+                    if !c.fallback_path.is_empty() {
+                        resolve_bnk(&c.fallback_path).map(|pk| (c.fallback_path, pk))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((out_path, pk)) = resolved {
+                if self_sourced && idx == 0 {
+                    // Candidate 0 is the canonical 2006 base BNK, which already plays the
+                    // original 2006 English audio in vanilla Remaster; remember it so we can
+                    // copy its high-quality vanilla Opus WEM directly to Remaster-changed BNKs.
+                    base_pak_key = Some(pk);
+                    continue;
+                }
                 rts.push(ResolvedBnk {
-                    out_path: c.primary_path,
+                    out_path,
                     pak_key: pk,
                     is_video: c.is_video,
                 });
-                continue;
-            }
-            if !c.fallback_path.is_empty() {
-                if let Some(pk) = resolve_bnk(&c.fallback_path) {
-                    rts.push(ResolvedBnk {
-                        out_path: c.fallback_path,
-                        pak_key: pk,
-                        is_video: c.is_video,
-                    });
-                }
             }
         }
         if rts.is_empty() {
@@ -743,6 +756,7 @@ fn run_phase_pak(
             is_custom: entry.is_custom,
             custom_path: entry.custom_path.clone(),
             archive_path: entry.archive_path.clone(),
+            base_pak_key,
             targets: rts,
         });
     }
@@ -814,6 +828,143 @@ fn run_phase_pak(
                             Err(_) => break,
                         }
                     };
+                    // In self-sourced English mode, inspect the canonical 2006 base BNK first:
+                    // skip targets that already point to the exact same media_id, and copy the
+                    // vanilla 2006 WEM bytes directly from game_pak into each Remaster-changed
+                    // target's own media_id (preserving UE5/Wwise's cooked media_id bindings!).
+                    // Fall back to encoding from the BSA MP3 only if no vanilla 2006 base WEM
+                    // exists in game_pak.
+                    if self_sourced {
+                        let base_mid = j.base_pak_key.as_ref().and_then(|bpk| {
+                            let entry = game_pak_ref.entries.get(bpk)?;
+                            let raw = game_pak_ref.read_entry(entry).ok()?;
+                            bnk::read_reference(&raw).ok().map(|(_, mid, _)| mid)
+                        });
+
+                        let mut filtered = Vec::with_capacity(j.targets.len());
+                        let mut read_err = None;
+                        for rt in &j.targets {
+                            let entry = &game_pak_ref.entries[&rt.pak_key];
+                            match game_pak_ref.read_entry(entry) {
+                                Err(e) => {
+                                    read_err = Some(format!("read bnk {}: {e}", rt.out_path));
+                                    break;
+                                }
+                                Ok(raw_bnk) => {
+                                    if let Ok((codec, media_id, _)) = bnk::read_reference(&raw_bnk)
+                                    {
+                                        if base_mid == Some(media_id) {
+                                            continue;
+                                        }
+                                        filtered.push((rt, raw_bnk, codec, media_id));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(err) = read_err {
+                            if tx
+                                .send(EncodedResult {
+                                    audio_name: j.audio_name,
+                                    wem_data: Vec::new(),
+                                    wem_sha1: [0u8; 20],
+                                    wem_out_paths: Vec::new(),
+                                    bnks: Vec::new(),
+                                    err: Some(err),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if filtered.is_empty() {
+                            if tx
+                                .send(EncodedResult {
+                                    audio_name: j.audio_name,
+                                    wem_data: Vec::new(),
+                                    wem_sha1: [0u8; 20],
+                                    wem_out_paths: Vec::new(),
+                                    bnks: Vec::new(),
+                                    err: None,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        let vanilla_wem = base_mid.and_then(|mid| {
+                            let rel = bnk::media_out_path(mid, false);
+                            for cand in [rel.clone(), format!("OblivionRemastered/{rel}")] {
+                                if let Some(entry) = game_pak_ref.entries.get(&cand.to_lowercase())
+                                {
+                                    if let Ok(data) = game_pak_ref.read_entry(entry) {
+                                        return Some(data);
+                                    }
+                                }
+                            }
+                            None
+                        });
+
+                        let wem_res = match vanilla_wem {
+                            Some(data) => Ok(data),
+                            None => match orig_set_ref.read_file(&j.archive_path) {
+                                Ok(Some(mp3)) => enc_c.encode_bytes(&mp3),
+                                Ok(None) => Err(format!("missing archive entry {}", j.archive_path)),
+                                Err(e) => Err(e),
+                            },
+                        };
+
+                        let res = match wem_res {
+                            Err(e) => EncodedResult {
+                                audio_name: j.audio_name,
+                                wem_data: Vec::new(),
+                                wem_sha1: [0u8; 20],
+                                wem_out_paths: Vec::new(),
+                                bnks: Vec::new(),
+                                err: Some(e),
+                            },
+                            Ok(wem_data) => {
+                                let wem_sha1 = sha1_digest(&wem_data);
+                                let mut wem_out_paths = Vec::with_capacity(filtered.len());
+                                let mut bnks = Vec::new();
+                                for (rt, raw_bnk, codec, media_id) in filtered {
+                                    wem_out_paths.push(bnk::media_out_path(media_id, rt.is_video));
+                                    if codec != bnk::CODEC_OPUS {
+                                        if let Ok((patched_bnk, _)) =
+                                            bnk::patch(&raw_bnk, wem_data.len() as u32)
+                                        {
+                                            let bnk_sha1 = sha1_digest(&patched_bnk);
+                                            let zlib_data = compress_zlib(&patched_bnk);
+                                            let zlib_sha1 = sha1_digest(&zlib_data);
+                                            bnks.push(PreparedBnk {
+                                                out_path: rt.out_path.clone(),
+                                                data: patched_bnk,
+                                                sha1: bnk_sha1,
+                                                zlib_data,
+                                                zlib_sha1,
+                                            });
+                                        }
+                                    }
+                                }
+                                EncodedResult {
+                                    audio_name: j.audio_name,
+                                    wem_data,
+                                    wem_sha1,
+                                    wem_out_paths,
+                                    bnks,
+                                    err: None,
+                                }
+                            }
+                        };
+                        if tx.send(res).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+
                     let wem_res = if j.is_file {
                         enc_c.encode_file(&j.file_path)
                     } else if j.is_custom {
@@ -854,8 +1005,10 @@ fn run_phase_pak(
                                         if let Ok((codec, media_id, _)) =
                                             bnk::read_reference(&raw_bnk)
                                         {
-                                            wem_out_paths
-                                                .push(bnk::media_out_path(media_id, rt.is_video));
+                                            wem_out_paths.push(bnk::media_out_path(
+                                                media_id,
+                                                rt.is_video,
+                                            ));
                                             // Only emit a patched .bnk when the vanilla codec
                                             // differs from Opus (e.g. PCM intro/outro videos).
                                             // Vanilla voice BNKs already use CODEC_OPUS and load
@@ -970,12 +1123,17 @@ fn run_phase_pak(
     Ok(())
 }
 
-fn run_phase_verify(pak_path: &Path) -> Result<(), String> {
+fn run_phase_verify(pak_path: &Path, cfg: &Config) -> Result<(), String> {
     let t0 = Instant::now();
     let r = pak::Reader::open(pak_path)?;
+    let game_pak = cfg
+        .find_obre_pak()
+        .ok()
+        .and_then(|p| pak::Reader::open(&p).ok());
 
     let mut checked = 0usize;
     let mut wems = 0usize;
+    let mut vanilla_refs = 0usize;
     let mut missing = 0usize;
     let mut size_mismatch = 0usize;
 
@@ -994,26 +1152,39 @@ fn run_phase_verify(pak_path: &Path) -> Result<(), String> {
         let (_, media_id, file_size) = bnk::read_reference(&data)
             .map_err(|err| format!("parse {}: {err}", e.path))?;
         let is_video = !lower.contains("/english(us)/");
-        let wem_key = bnk::media_out_path(media_id, is_video).to_lowercase();
+        let wem_rel = bnk::media_out_path(media_id, is_video);
+        let wem_key = wem_rel.to_lowercase();
         checked += 1;
-        match r.entries.get(&wem_key) {
-            None => missing += 1,
-            Some(wem_entry) => {
-                if u64::from(file_size) != wem_entry.uncompressed_size {
-                    size_mismatch += 1;
+        if let Some(wem_entry) = r.entries.get(&wem_key) {
+            if u64::from(file_size) != wem_entry.uncompressed_size {
+                size_mismatch += 1;
+            }
+        } else if let Some(gp) = &game_pak {
+            let vanilla_entry = [wem_rel.clone(), format!("OblivionRemastered/{wem_rel}")]
+                .into_iter()
+                .find_map(|c| gp.entries.get(&c.to_lowercase()));
+            match vanilla_entry {
+                None => missing += 1,
+                Some(ve) => {
+                    vanilla_refs += 1;
+                    if u64::from(file_size) != ve.uncompressed_size {
+                        size_mismatch += 1;
+                    }
                 }
             }
+        } else {
+            missing += 1;
         }
     }
 
     println!(
-        "[VERIFY] {}: bnks={checked} wems={wems} missing={missing} sizeMismatch={size_mismatch} ({})",
+        "[VERIFY] {}: bnks={checked} wems={wems} vanillaRefs={vanilla_refs} missing={missing} sizeMismatch={size_mismatch} ({})",
         pak_path.display(),
         fmt_duration(t0.elapsed())
     );
-    if wems == 0 || missing > 0 || size_mismatch > 0 {
+    if (wems == 0 && checked == 0) || missing > 0 || size_mismatch > 0 {
         return Err(format!(
-            "verification failed: wems={wems} missing={missing} sizeMismatch={size_mismatch}"
+            "verification failed: bnks={checked} wems={wems} missing={missing} sizeMismatch={size_mismatch}"
         ));
     }
     Ok(())
