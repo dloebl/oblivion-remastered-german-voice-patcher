@@ -18,7 +18,7 @@ Optional, configurable in `config\settings.txt` or via CLI flags:
 
 | Setting | CLI Flag | Default | Meaning |
 | --- | --- | --- | --- |
-| `LANGUAGE` | `-language` | `german` | Voice language (`german`, `french`, or `english`). `french` uses `custom\french\` mappings and `-5.3` dB loudness correction; `english` restores the original 2006 English voices + LipSync directly from Oblivion Remastered's own files (no original 2006 Oblivion install required, works with Standard and Deluxe editions) |
+| `LANGUAGE` | `-language` | `german` | Voice language (`german`, `french`, or `original`; alias: `english`). `french` uses `custom\french\` mappings and `-5.3` dB loudness correction; `original` restores the original 2006 English voices + LipSync directly from Oblivion Remastered's own files (no original 2006 Oblivion install required, works with Standard and Deluxe editions) |
 | `OPUS_BITRATE` | `-bitrate` | `64k` | Opus target bitrate (Superwideband 0–12 kHz, VBR + 4-byte silence frames + content-addressed `.pak` deduplication). Sources are 64 kbit/s mono MP3 with 99.6% energy below 12 kHz (`64k` VBR ≈ 1.5 GB, `72k` VBR ≈ 1.7 GB) |
 | `OPUS_GAIN_DB` | `-gain` | `-4.6` (`-5.3` for French) | Level correction. Original Oblivion runs louder than the Remaster while BNK volumes match English levels. Set to `0` to keep original loudness |
 | `GENERATE_LIPSYNC` | `-no-lipsync` | `true` | Generates German lipsync animations (`.utoc`/`.ucas`/`.pak`) directly from the original `.lip` files. Set to `false` or pass `-no-lipsync` to skip |

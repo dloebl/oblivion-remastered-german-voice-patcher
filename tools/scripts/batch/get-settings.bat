@@ -23,7 +23,11 @@ if exist "%CONFIG_FILE%" (
         call :prompt_language
     )
 
-    if /i not "!LANGUAGE!"=="english" (
+    if /i "!LANGUAGE!"=="english" set "LANGUAGE=original"
+    if /i "!LANGUAGE!"=="en" set "LANGUAGE=original"
+    if /i "!LANGUAGE!"=="classic" set "LANGUAGE=original"
+
+    if /i not "!LANGUAGE!"=="original" (
         if not exist "!DIRECTORY_ORIGINAL!\Oblivion - Voices1.bsa" (
             call :check_path "!DIRECTORY_ORIGINAL!" "Oblivion - Voices1.bsa" "Original Oblivion" "eingabe_original"
         )
@@ -139,7 +143,7 @@ exit /b
 echo Select voice language:
 echo   [1] German (default, requires original German Oblivion)
 echo   [2] French (requires original French Oblivion)
-echo   [3] English - Original 2006 Voices (no original Oblivion required)
+echo   [3] Original (2006 English Voices - no original Oblivion required)
 
 :prompt_language_loop
 set "langAnswer="
@@ -154,10 +158,11 @@ if /i "!langAnswer!"=="de" set "selectedLang=german"
 if "!langAnswer!"=="2" set "selectedLang=french"
 if /i "!langAnswer!"=="french" set "selectedLang=french"
 if /i "!langAnswer!"=="fr" set "selectedLang=french"
-if "!langAnswer!"=="3" set "selectedLang=english"
-if /i "!langAnswer!"=="english" set "selectedLang=english"
-if /i "!langAnswer!"=="en" set "selectedLang=english"
-if /i "!langAnswer!"=="classic" set "selectedLang=english"
+if "!langAnswer!"=="3" set "selectedLang=original"
+if /i "!langAnswer!"=="original" set "selectedLang=original"
+if /i "!langAnswer!"=="english" set "selectedLang=original"
+if /i "!langAnswer!"=="en" set "selectedLang=original"
+if /i "!langAnswer!"=="classic" set "selectedLang=original"
 
 if defined selectedLang (
     if exist "%CONFIG_FILE%" (

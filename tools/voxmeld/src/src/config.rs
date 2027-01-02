@@ -8,6 +8,14 @@ pub const DEFAULT_OPUS_BITRATE: &str = "64k";
 pub const DEFAULT_OPUS_GAIN_DB: &str = "-4.6";
 pub const ENGLISH_DLC_SIZE_BYTES: u64 = 4_018_605;
 
+/// Normalizes a user-supplied language identifier (e.g. `english`, `en`, `classic` -> `original`).
+pub fn normalize_language(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "english" | "en" | "classic" | "original" => "original".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub const BASE_BSA_NAMES: &[&str] = &[
     "Oblivion - Voices1.bsa",
     "Oblivion - Voices2.bsa",
@@ -116,12 +124,12 @@ impl Config {
 
         let language = language_override
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_lowercase())
+            .map(normalize_language)
             .or_else(|| {
                 settings
                     .get("LANGUAGE")
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.to_lowercase())
+                    .map(|s| normalize_language(s))
             })
             .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
 
@@ -195,7 +203,7 @@ impl Config {
                     return Err(err);
                 }
                 let effective_lang = lang_override
-                    .map(|s| s.to_lowercase())
+                    .map(normalize_language)
                     .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
                 let version = fs::read_to_string(repo_root.join("config").join("version.txt"))
                     .map_err(|e| format!("read version.txt: {e}"))?
@@ -282,7 +290,7 @@ impl Config {
     /// Returns true when the language sources its 2006 voice `.mp3`/`.lip` files
     /// directly from the Oblivion Remastered BSAs (no separate OG Oblivion install needed).
     pub fn uses_remaster_as_source(&self) -> bool {
-        self.language == "english"
+        self.language == "original"
     }
 
     pub fn voices_pak_name(&self) -> String {
@@ -540,10 +548,16 @@ mod tests {
         assert!(cfg_fr.voices_pak_name().starts_with("french-voices-"));
         assert!(!cfg_fr.uses_remaster_as_source());
 
+        let cfg_orig = Config::load_for_language(&repo_root, Some("original")).unwrap();
+        assert_eq!(cfg_orig.language, "original");
+        assert!(cfg_orig.uses_remaster_as_source());
+        assert!(cfg_orig.voices_pak_name().starts_with("original-voices-"));
+
+        // `english` acts as an alias for `original`.
         let cfg_en = Config::load_for_language(&repo_root, Some("english")).unwrap();
-        assert_eq!(cfg_en.language, "english");
+        assert_eq!(cfg_en.language, "original");
         assert!(cfg_en.uses_remaster_as_source());
-        assert!(cfg_en.voices_pak_name().starts_with("english-voices-"));
+        assert!(cfg_en.voices_pak_name().starts_with("original-voices-"));
     }
 
     #[test]

@@ -43,6 +43,9 @@ if exist "%CONFIG_FILE%" (
 )
 
 if not defined LANGUAGE set "LANGUAGE=german"
+if /i "!LANGUAGE!"=="english" set "LANGUAGE=original"
+if /i "!LANGUAGE!"=="en" set "LANGUAGE=original"
+if /i "!LANGUAGE!"=="classic" set "LANGUAGE=original"
 
 set "RESULT_FOLDER=Mod\Content"
 set "VOICES_1=Oblivion - Voices1"

@@ -34,7 +34,8 @@ pub struct ValidationStats {
 
 impl Engine {
     pub fn load(custom_dir: &Path, language: &str) -> Result<Self, String> {
-        let lang_dir = custom_dir.join(language);
+        let language = config::normalize_language(language);
+        let lang_dir = custom_dir.join(&language);
 
         let folders_raw = config::parse_kv_file(&lang_dir.join("folders.txt"))
             .map_err(|e| format!("read folders.txt: {e}"))?;
@@ -103,7 +104,7 @@ impl Engine {
         // (`dark_elf`, `wood_elf`, `khajiit`, `breton`, `orc`) plus `altvoice`/`beggar`
         // subfolders. Index canonical 2006 races first and only fall back to split-race
         // entries when no canonical entry exists (e.g. DLCVileLair breton/m).
-        if self.language == "english" {
+        if self.language == "original" {
             let mut deferred_split: Vec<(String, String, String)> = Vec::new();
             for raw in raw_archive_paths {
                 let norm = normalize_path(raw);
@@ -397,15 +398,20 @@ mod tests {
     }
 
     #[test]
-    fn test_load_english_mappings_and_dedup() {
+    fn test_load_original_mappings_and_dedup() {
         let custom_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("..")
             .join("custom");
-        let eng = Engine::load(&custom_dir, "english").unwrap();
+        let eng = Engine::load(&custom_dir, "original").unwrap();
+        assert_eq!(eng.language, "original");
         assert_eq!(eng.folder_map.get("high elf").map(String::as_str), Some("high_elf"));
         assert_eq!(eng.race_alternatives.get("khajiit").map(String::as_str), Some("argonian"));
+
+        // `english` alias resolves to `original`.
+        let eng_alias = Engine::load(&custom_dir, "english").unwrap();
+        assert_eq!(eng_alias.language, "original");
 
         let raw_remaster = vec![
             r"Sound\Voice\Oblivion.esm\High Elf\M\hello_0001_1.mp3".to_string(),

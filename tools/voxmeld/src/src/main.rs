@@ -165,7 +165,7 @@ fn parse_args() -> Result<CliArgs, String> {
 fn print_usage() {
     println!("Usage: patcher [flags]");
     println!("  -root <path>         path to patcher repository root (default \".\")");
-    println!("  -language <lang>     override LANGUAGE (german, french, english; default \"german\")");
+    println!("  -language <lang>     override LANGUAGE (german, french, original; alias: english; default \"german\")");
     println!("  -phase <phase>       check, bsa, wem, pak, lipsync, all, verify, diff-bsa (default \"check\")");
     println!("  -in <file>           input audio/video file (for -phase wem)");
     println!("  -out <path>          output file (for -phase wem) or Mod output directory");
